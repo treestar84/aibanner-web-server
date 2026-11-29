@@ -1,3 +1,4 @@
+import { applyInternalDelta } from "./manual_priority";
 import type { NormalizedKeyword } from "./keywords";
 import type { RssItem } from "./rss";
 
@@ -505,4 +506,53 @@ export function calculateStabilityDelta(
   if (isStale) delta -= 0.02;
 
   return parseFloat(delta.toFixed(4));
+}
+
+// 네이버 데이터랩 검색 관심도가 랭킹에 개입할 수 있는 최대 폭.
+// 기존 policy/stability delta(±0.02~0.08)와 같은 자릿수로 맞춰, "원래 시스템은
+// 그대로 두고 보정만 얹는다"는 설계 의도를 계수 자체로 강제한다.
+export const SEARCH_INTEREST_MAX_DELTA = 0.05;
+
+/**
+ * 검색 관심도(0~1) 기반 후처리 보정치.
+ *
+ * 데이터가 없으면(undefined/null/NaN) 0 — 관심도를 못 구한 키워드를 감점하면
+ * 데이터랩 장애가 곧 랭킹 왜곡이 되므로, "신호 없음"은 반드시 중립이어야 한다.
+ * 값이 있으면 관심도에 비례해 최대 +0.05까지 가산하며, 감점은 하지 않는다.
+ */
+export function calculateSearchInterestDelta(
+  interestRatio: number | null | undefined
+): number {
+  if (interestRatio == null || !Number.isFinite(interestRatio)) return 0;
+
+  const clamped = Math.min(Math.max(interestRatio, 0), 1);
+  return parseFloat((clamped * SEARCH_INTEREST_MAX_DELTA).toFixed(4));
+}
+
+/**
+ * 이미 스코어링·정렬이 끝난 후보 목록에 검색 관심도 보정을 얹고 다시 정렬한다.
+ *
+ * `interestByKeyword`의 키는 keywordId가 아니라 데이터랩에 실제로 보낸 키워드
+ * 표면형(`item.keyword.keyword`)이다. 관심도를 못 구한 키워드는 델타 0이므로,
+ * 조회가 통째로 실패해 빈 맵이 들어와도 기존 순서가 그대로 보존된다.
+ */
+export function applySearchInterestDeltas<
+  T extends {
+    keyword: NormalizedKeyword;
+    score: { internal: number; total: number };
+  },
+>(
+  items: T[],
+  interestByKeyword: Map<string, number>,
+  deltaByKeywordId: Map<string, number>
+): T[] {
+  return items
+    .map((item) => {
+      const delta = calculateSearchInterestDelta(
+        interestByKeyword.get(item.keyword.keyword)
+      );
+      deltaByKeywordId.set(item.keyword.keywordId, delta);
+      return applyInternalDelta(item, delta);
+    })
+    .sort((a, b) => b.score.total - a.score.total);
 }
