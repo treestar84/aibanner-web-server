@@ -1378,7 +1378,7 @@ export async function getKeywordSparkline(
   keywordId: string,
   days = 7,
 ): Promise<number[]> {
-  if (process.env.KEYWORD_SPARKLINE_FROM_SNAPSHOTS_ENABLED === "1") {
+  if (process.env.KEYWORD_SPARKLINE_FROM_SNAPSHOTS_ENABLED !== "0") {
     try {
       const series = await getKeywordSparklines([keywordId], days);
       return series.get(keywordId) ?? [];
@@ -1386,37 +1386,51 @@ export async function getKeywordSparkline(
       console.warn("[sparkline] snapshot history unavailable; using daily statistics");
     }
   }
-  const rows = (await sql`
-    SELECT appearance_count
-    FROM keyword_daily_stats
-    WHERE keyword_id = ${keywordId}
-    ORDER BY stat_date DESC
-    LIMIT ${days}
-  `) as { appearance_count: number }[];
-  return rows.map((r) => r.appearance_count).reverse();
+  try {
+    const series = await loadKeywordSparklines([keywordId], async (range) => {
+      const [, rows] = await sql.transaction([
+        sql`SET LOCAL statement_timeout = '500ms'`,
+        sql`
+          SELECT keyword_id, TO_CHAR(stat_date, 'YYYY-MM-DD') AS stat_date, appearance_count
+          FROM keyword_daily_stats
+          WHERE keyword_id = ${keywordId}
+            AND stat_date >= ${range.startInclusive.slice(0, 10)}::date
+            AND stat_date < ${range.endExclusive.slice(0, 10)}::date
+        `,
+      ], { readOnly: true, fetchOptions: { signal: AbortSignal.timeout(1_000) } });
+      return rows as KeywordDailyCount[];
+    }, days);
+    return series.get(keywordId) ?? [];
+  } catch {
+    // A history lookup failure must not hide the rest of the keyword detail.
+    console.warn("[sparkline] daily statistics unavailable");
+    return [];
+  }
 }
 
 export async function getKeywordSparklines(
   keywordIds: readonly string[],
   days = 7,
 ): Promise<Map<string, number[]>> {
-  // 최근 7일은 기존 상세 보관 기간 안에 있다. 집계 배치의 실행 시각에 의존하지 않는다.
-  return loadKeywordSparklines(
-    keywordIds,
-    async (range) => (await sql`
-      SELECT k.keyword_id,
-        TO_CHAR(s.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS stat_date,
-        COUNT(DISTINCT k.snapshot_id)::int AS appearance_count
-      FROM keywords k
-      JOIN snapshots s ON s.snapshot_id = k.snapshot_id
-      WHERE k.keyword_id = ANY(${range.keywordIds}::text[])
-        AND (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed')
-        AND s.created_at >= ${range.startInclusive}::timestamptz
-        AND s.created_at < ${range.endExclusive}::timestamptz
-      GROUP BY k.keyword_id, stat_date
-    `) as KeywordDailyCount[],
-    days,
-  );
+  // Keep the optional chart within a bounded read. The recent window fits the detailed retention period.
+  return loadKeywordSparklines(keywordIds, async (range) => {
+    const [, rows] = await sql.transaction([
+      sql`SET LOCAL statement_timeout = '1000ms'`,
+      sql`
+        SELECT k.keyword_id,
+          TO_CHAR(s.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS stat_date,
+          COUNT(*)::int AS appearance_count
+        FROM snapshots s
+        JOIN keywords k ON k.snapshot_id = s.snapshot_id
+        WHERE k.keyword_id = ANY(${range.keywordIds}::text[])
+          AND (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed')
+          AND s.created_at >= ${range.startInclusive}::timestamptz
+          AND s.created_at < ${range.endExclusive}::timestamptz
+        GROUP BY k.keyword_id, stat_date
+      `,
+    ], { readOnly: true, fetchOptions: { signal: AbortSignal.timeout(1_500) } });
+    return rows as KeywordDailyCount[];
+  }, days);
 }
 
 export async function deleteSourcesOlderThan(
