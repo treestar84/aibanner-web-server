@@ -1,5 +1,9 @@
 import { sql } from "@/lib/db/client";
-import type { ClientMeta, ClientErrorItem, AnalyticsEventItem } from "@/lib/api/client_reports";
+import type {
+  ClientMeta,
+  ClientErrorItem,
+  AnalyticsEventItem,
+} from "@/lib/api/client_reports";
 
 // ─── 테이블 보장 ──────────────────────────────────────────────────────────────
 // schema.sql이 정본이지만, 마이그레이션 실행 전에 배포가 먼저 나가도
@@ -58,7 +62,11 @@ export function ensureTelemetryTables(): Promise<void> {
 
 // ─── app_config ───────────────────────────────────────────────────────────────
 
-export const APP_CONFIG_KEYS = ["min_supported_version", "notice", "features"] as const;
+export const APP_CONFIG_KEYS = [
+  "min_supported_version",
+  "notice",
+  "features",
+] as const;
 export type AppConfigKey = (typeof APP_CONFIG_KEYS)[number];
 
 export async function getAppConfigRows(): Promise<Record<string, unknown>> {
@@ -72,7 +80,10 @@ export async function getAppConfigRows(): Promise<Record<string, unknown>> {
   return result;
 }
 
-export async function setAppConfigValue(key: AppConfigKey, value: unknown): Promise<void> {
+export async function setAppConfigValue(
+  key: AppConfigKey,
+  value: unknown,
+): Promise<void> {
   await ensureTelemetryTables();
   await sql`
     INSERT INTO app_config (key, value, updated_at)
@@ -84,47 +95,53 @@ export async function setAppConfigValue(key: AppConfigKey, value: unknown): Prom
 
 export async function recordClientErrors(
   meta: ClientMeta,
-  items: ClientErrorItem[]
+  items: ClientErrorItem[],
 ): Promise<number> {
   await ensureTelemetryTables();
-  let accepted = 0;
-  for (const item of items) {
-    await sql`
-      INSERT INTO client_error_groups (
-        day, fingerprint, app_version, platform, os_version, device_model,
-        message, sample_stack, is_fatal, count
-      ) VALUES (
-        CURRENT_DATE, ${item.fingerprint}, ${meta.appVersion}, ${meta.platform},
-        ${meta.osVersion}, ${meta.deviceModel}, ${item.message}, ${item.stack},
-        ${item.isFatal}, ${item.count}
-      )
-      ON CONFLICT (day, fingerprint, app_version) DO UPDATE SET
-        count = client_error_groups.count + EXCLUDED.count,
-        is_fatal = client_error_groups.is_fatal OR EXCLUDED.is_fatal,
-        last_seen_at = NOW()`;
-    accepted += 1;
-  }
-  return accepted;
+  if (!items.length) return 0;
+  const payload = JSON.stringify(
+    items.map((item) => ({
+      fingerprint: item.fingerprint,
+      message: item.message,
+      stack: item.stack,
+      fatal: item.isFatal,
+      count: item.count,
+    })),
+  );
+  await sql`
+    INSERT INTO client_error_groups (
+      day, fingerprint, app_version, platform, os_version, device_model,
+      message, sample_stack, is_fatal, count
+    ) SELECT CURRENT_DATE, fingerprint, ${meta.appVersion}, ${meta.platform},
+      ${meta.osVersion}, ${meta.deviceModel}, (array_agg(message))[1], (array_agg(stack))[1], BOOL_OR(fatal), SUM(count)
+    FROM jsonb_to_recordset(${payload}::jsonb) AS batch(fingerprint text, message text, stack text, fatal boolean, count bigint)
+    GROUP BY fingerprint
+    ON CONFLICT (day, fingerprint, app_version) DO UPDATE SET
+      count = client_error_groups.count + EXCLUDED.count,
+      is_fatal = client_error_groups.is_fatal OR EXCLUDED.is_fatal,
+      last_seen_at = NOW()`;
+  return items.length;
 }
 
 // ─── 애널리틱스 ───────────────────────────────────────────────────────────────
 
 export async function recordAnalyticsEvents(
   meta: ClientMeta,
-  items: AnalyticsEventItem[]
+  items: AnalyticsEventItem[],
 ): Promise<number> {
   await ensureTelemetryTables();
   await sql`
-    INSERT INTO analytics_client_daily (day, client_id, platform, app_version)
-    VALUES (CURRENT_DATE, ${meta.clientId}, ${meta.platform}, ${meta.appVersion})
-    ON CONFLICT (day, client_id) DO NOTHING`;
-  for (const item of items) {
-    await sql`
-      INSERT INTO analytics_event_daily (day, name, app_version, count)
-      VALUES (CURRENT_DATE, ${item.name}, ${meta.appVersion}, ${item.count})
-      ON CONFLICT (day, name, app_version) DO UPDATE SET
-        count = analytics_event_daily.count + EXCLUDED.count`;
-  }
+    WITH client AS (
+      INSERT INTO analytics_client_daily (day, client_id, platform, app_version)
+      VALUES (CURRENT_DATE, ${meta.clientId}, ${meta.platform}, ${meta.appVersion})
+      ON CONFLICT (day, client_id) DO NOTHING
+    )
+    INSERT INTO analytics_event_daily (day, name, app_version, count)
+    SELECT CURRENT_DATE, name, ${meta.appVersion}, SUM(count)
+    FROM jsonb_to_recordset(${JSON.stringify(items)}::jsonb) AS batch(name text, count bigint)
+    GROUP BY name
+    ON CONFLICT (day, name, app_version) DO UPDATE SET
+      count = analytics_event_daily.count + EXCLUDED.count`;
   return items.length;
 }
 

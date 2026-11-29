@@ -1,3 +1,13 @@
+import {
+  searchResourceGuardsEnabled,
+  snapshotPublicationEnabled,
+  uploadResourceGuardsEnabled,
+} from "@/lib/deferred-rollout";
+import { getLatestSnapshotWithKeywords } from "@/lib/db/queries";
+import { acquireLease, pruneResourceGuards, releaseLease } from "@/lib/db/resource-guards";
+import { latestDueSlot, resolveScheduleUtc } from "@/lib/pipeline/schedule";
+import { publishContentBundles } from "@/lib/content/publisher";
+import type { PipelineMode } from "@/lib/pipeline/mode";
 import { NextRequest, NextResponse } from "next/server";
 import { runSnapshotPipeline } from "@/lib/pipeline/snapshot";
 import { parsePipelineMode } from "@/lib/pipeline/mode";
@@ -29,6 +39,51 @@ export async function GET(req: NextRequest) {
 
   const mode = parsePipelineMode(req.nextUrl.searchParams.get("mode"));
   const runRetention = req.nextUrl.searchParams.get("retention") === "1";
+  if (!snapshotPublicationEnabled()) return runSnapshotCron(mode, runRetention);
+
+  const leaseKey = `snapshot:${mode}`;
+  let lease: string | null;
+  try {
+    lease = await acquireLease(leaseKey, 360);
+  } catch {
+    return NextResponse.json({ error: "Pipeline guard unavailable" }, { status: 503 });
+  }
+  if (!lease) {
+    return NextResponse.json({ error: "Pipeline already running" }, {
+      status: 429,
+      headers: { "Retry-After": "60" },
+    });
+  }
+  try {
+    await pruneResourceGuards().catch((error) => console.error("[cron/guards-prune]", error));
+    if (!runRetention && req.nextUrl.searchParams.get("due") === "1") {
+      const latest = await getLatestSnapshotWithKeywords(mode);
+      const due = latestDueSlot(new Date(), resolveScheduleUtc(mode));
+      if (latest && new Date(latest.updated_at_utc) >= due) {
+        const contentPublication = await publishAfterSnapshot(mode);
+        return NextResponse.json({ ok: true, skipped: "already_current", contentPublication });
+      }
+    }
+    return await runSnapshotCron(mode, runRetention, true);
+  } catch (error) {
+    console.error("[cron/guarded-snapshot]", error);
+    return NextResponse.json({ error: "Pipeline failed" }, { status: 500 });
+  } finally {
+    await releaseLease(leaseKey, lease).catch((error) => console.error("[cron/lease-release]", error));
+  }
+}
+
+async function publishAfterSnapshot(mode: PipelineMode) {
+  if (mode !== "realtime") return null;
+  try {
+    return await publishContentBundles();
+  } catch (error) {
+    console.error("[cron/content-publication]", error);
+    return { error: "Content publication failed" };
+  }
+}
+
+async function runSnapshotCron(mode: PipelineMode, runRetention: boolean, publish = false) {
   const startedAt = Date.now();
 
   // YouTube recommend collection (independent of snapshot pipeline)
@@ -73,6 +128,11 @@ export async function GET(req: NextRequest) {
   try {
     const result = await runSnapshotPipeline({ mode });
 
+    const contentPublication = publish ? await publishAfterSnapshot(mode) : undefined;
+    if (!publish && (searchResourceGuardsEnabled() || uploadResourceGuardsEnabled())) {
+      await pruneResourceGuards().catch((error) => console.error("[cron/guards-prune]", error));
+    }
+
     let retention: RetentionRunResult | null = null;
     let retentionError: string | null = null;
 
@@ -93,6 +153,7 @@ export async function GET(req: NextRequest) {
     const durationMs = Date.now() - startedAt;
     return NextResponse.json({
       ok: true,
+      contentPublication,
       mode: result.mode,
       snapshotId: result.snapshotId,
       keywordCount: result.keywordCount,

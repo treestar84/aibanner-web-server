@@ -704,6 +704,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_point_ledger_once_per_day
   ON point_ledger(device_id, action, day_bucket)
   WHERE action IN ('attendance');
 
+-- 완료되기 전 스냅샷이 공개 latest를 앞지르지 않게 한다. 기존 발행본은 호환 유지.
+ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS publication_status TEXT NOT NULL DEFAULT 'completed';
+CREATE TABLE IF NOT EXISTS content_publish_leases (
+  name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL
+);
+
 -- 2026-10-20 영수증·flying: 앱이 발행한 트렌드 영수증과 공개 링크(/r/{code}) 열람,
 -- 앱 내 공유·복사 행동을 모아 사용자별 flying 수치를 만든다.
 CREATE TABLE IF NOT EXISTS receipts (
@@ -736,3 +742,21 @@ CREATE INDEX IF NOT EXISTS idx_flying_shares_device_day ON flying_shares(device_
 -- 2026-10-20 영수증에 담긴 글의 키(발행 순서). 공개 페이지가 삭제·숨김된
 -- 커뮤니티 글을 가리는 데 쓴다.
 ALTER TABLE receipts ADD COLUMN IF NOT EXISTS content_keys TEXT[] NOT NULL DEFAULT '{}';
+
+-- Shared cost, concurrency and uploaded-image ownership guards.
+CREATE TABLE IF NOT EXISTS resource_budget (
+  bucket TEXT NOT NULL, day DATE NOT NULL, used BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (bucket, day)
+);
+CREATE TABLE IF NOT EXISTS resource_lease (
+  key TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE IF NOT EXISTS search_result_cache (
+  key TEXT PRIMARY KEY, payload JSONB NOT NULL, refreshed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS search_result_cache_age ON search_result_cache(refreshed_at);
+CREATE TABLE IF NOT EXISTS uploaded_images (
+  url TEXT PRIMARY KEY, owner TEXT NOT NULL, bytes INTEGER NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS uploaded_images_owner ON uploaded_images(owner);
