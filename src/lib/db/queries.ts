@@ -1,4 +1,4 @@
-import { snapshotPublicationEnabled } from "@/lib/deferred-rollout";
+import { snapshotPublicationEnabled, snapshotPublicationReadsEnabled } from "@/lib/deferred-rollout";
 import { sql } from "./client";
 import {
   buildExtendedManualKeywordWindow,
@@ -806,8 +806,7 @@ export async function deleteYoutubeRecommendChannel(
   return rows.length > 0;
 }
 
-// 이전 스키마를 읽는 ISR 빌드도 동작하게 publication_status는 JSON projection으로 조회한다.
-// 새 pipeline을 배포하기 전에는 아래 추가 migration을 반드시 적용해야 한다.
+// 기존 스키마에서도 읽을 수 있으며, reader flag가 꺼지면 publication 필터를 건너뛴다.
 // ─── Snapshot queries ─────────────────────────────────────────────────────────
 
 export async function getLatestSnapshot(
@@ -816,13 +815,13 @@ export async function getLatestSnapshot(
   const rows = mode
     ? ((await sql`
       SELECT * FROM snapshots
-      WHERE COALESCE(to_jsonb(snapshots)->>'publication_status','completed') = 'completed' AND pipeline_mode = ${mode}
+      WHERE (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(snapshots)->>'publication_status', 'completed') = 'completed') AND pipeline_mode = ${mode}
       ORDER BY created_at DESC
       LIMIT 1
     `) as Snapshot[])
     : ((await sql`
       SELECT * FROM snapshots
-      WHERE COALESCE(to_jsonb(snapshots)->>'publication_status','completed') = 'completed'
+      WHERE (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(snapshots)->>'publication_status', 'completed') = 'completed')
       ORDER BY created_at DESC
       LIMIT 1
     `) as Snapshot[]);
@@ -835,7 +834,7 @@ export async function getLatestSnapshotWithKeywords(
   const rows = mode
     ? ((await sql`
       SELECT s.* FROM snapshots s
-      WHERE COALESCE(to_jsonb(s)->>'publication_status','completed') = 'completed' AND s.pipeline_mode = ${mode}
+      WHERE (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND s.pipeline_mode = ${mode}
         AND EXISTS (
           SELECT 1 FROM keywords k
           WHERE k.snapshot_id = s.snapshot_id
@@ -845,7 +844,7 @@ export async function getLatestSnapshotWithKeywords(
     `) as Snapshot[])
     : ((await sql`
       SELECT s.* FROM snapshots s
-      WHERE COALESCE(to_jsonb(s)->>'publication_status','completed') = 'completed' AND EXISTS (
+      WHERE (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND EXISTS (
         SELECT 1 FROM keywords k
         WHERE k.snapshot_id = s.snapshot_id
       )
@@ -862,7 +861,7 @@ export async function getRecentSnapshots(
   if (mode) {
     return (await sql`
       SELECT * FROM snapshots
-      WHERE COALESCE(to_jsonb(snapshots)->>'publication_status','completed') = 'completed' AND pipeline_mode = ${mode}
+      WHERE (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(snapshots)->>'publication_status', 'completed') = 'completed') AND pipeline_mode = ${mode}
       ORDER BY created_at DESC
       LIMIT ${limit}
     `) as Snapshot[];
@@ -870,7 +869,7 @@ export async function getRecentSnapshots(
 
   return (await sql`
     SELECT * FROM snapshots
-    WHERE COALESCE(to_jsonb(snapshots)->>'publication_status','completed') = 'completed'
+    WHERE (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(snapshots)->>'publication_status', 'completed') = 'completed')
     ORDER BY created_at DESC
     LIMIT ${limit}
   `) as Snapshot[];
@@ -946,9 +945,13 @@ export async function getSnapshotById(
   const rows = (await sql`
     SELECT * FROM snapshots
     WHERE snapshot_id = ${snapshotId}
-      AND COALESCE(to_jsonb(snapshots)->>'publication_status', 'completed') = 'completed'
+      AND (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(snapshots)->>'publication_status', 'completed') = 'completed')
   `) as Snapshot[];
   return rows[0] ?? null;
+}
+
+export async function assertSnapshotPublicationSchema(): Promise<void> {
+  await sql`SELECT publication_status FROM snapshots LIMIT 0`;
 }
 
 export async function insertSnapshot(
@@ -1019,7 +1022,7 @@ export async function getHotKeywords(
         FROM keywords k
         JOIN snapshots s ON s.snapshot_id = k.snapshot_id
         WHERE k.rank <= ${topRankLimit}
-          AND COALESCE(to_jsonb(s)->>'publication_status','completed') = 'completed' AND s.pipeline_mode = ${mode}
+          AND (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND s.pipeline_mode = ${mode}
           AND s.created_at >= NOW() - (${lifecycleDays} * INTERVAL '1 day')
       ),
       latest_keywords AS (
@@ -1029,7 +1032,7 @@ export async function getHotKeywords(
         FROM keywords k
         JOIN snapshots s ON s.snapshot_id = k.snapshot_id
         JOIN active_keyword_ids a ON a.keyword_id = k.keyword_id
-        WHERE COALESCE(to_jsonb(s)->>'publication_status','completed') = 'completed' AND s.pipeline_mode = ${mode}
+        WHERE (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND s.pipeline_mode = ${mode}
         ORDER BY k.keyword_id,
           (CASE WHEN k.summary_short IS NOT NULL AND k.summary_short != '' THEN 0 ELSE 1 END),
           s.created_at DESC
@@ -1054,7 +1057,7 @@ export async function getHotKeywords(
       FROM keywords k
       JOIN snapshots s ON s.snapshot_id = k.snapshot_id
       WHERE k.rank <= ${topRankLimit}
-        AND COALESCE(to_jsonb(s)->>'publication_status','completed') = 'completed' AND s.created_at >= NOW() - (${lifecycleDays} * INTERVAL '1 day')
+        AND (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND s.created_at >= NOW() - (${lifecycleDays} * INTERVAL '1 day')
     ),
     latest_keywords AS (
       SELECT DISTINCT ON (k.keyword_id)
@@ -1063,7 +1066,7 @@ export async function getHotKeywords(
       FROM keywords k
       JOIN snapshots s ON s.snapshot_id = k.snapshot_id
       JOIN active_keyword_ids a ON a.keyword_id = k.keyword_id
-      WHERE COALESCE(to_jsonb(s)->>'publication_status','completed') = 'completed'
+      WHERE (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed')
       ORDER BY k.keyword_id,
         (CASE WHEN k.summary_short IS NOT NULL AND k.summary_short != '' THEN 0 ELSE 1 END),
         s.created_at DESC
@@ -1100,7 +1103,7 @@ export async function getKeywordInLatestSnapshot(
     SELECT k.* FROM keywords k
     JOIN snapshots s ON k.snapshot_id = s.snapshot_id
     WHERE k.keyword_id = ${keywordId}
-      AND COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed'
+      AND (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed')
     ORDER BY
       (CASE WHEN k.summary_short IS NOT NULL AND k.summary_short != '' THEN 0 ELSE 1 END),
       s.created_at DESC
@@ -1375,8 +1378,22 @@ export async function getKeywordSparkline(
   keywordId: string,
   days = 7,
 ): Promise<number[]> {
-  const sparklines = await getKeywordSparklines([keywordId], days);
-  return sparklines.get(keywordId) ?? [];
+  if (process.env.KEYWORD_SPARKLINE_FROM_SNAPSHOTS_ENABLED === "1") {
+    try {
+      const series = await getKeywordSparklines([keywordId], days);
+      return series.get(keywordId) ?? [];
+    } catch {
+      console.warn("[sparkline] snapshot history unavailable; using daily statistics");
+    }
+  }
+  const rows = (await sql`
+    SELECT appearance_count
+    FROM keyword_daily_stats
+    WHERE keyword_id = ${keywordId}
+    ORDER BY stat_date DESC
+    LIMIT ${days}
+  `) as { appearance_count: number }[];
+  return rows.map((r) => r.appearance_count).reverse();
 }
 
 export async function getKeywordSparklines(
@@ -1393,7 +1410,7 @@ export async function getKeywordSparklines(
       FROM keywords k
       JOIN snapshots s ON s.snapshot_id = k.snapshot_id
       WHERE k.keyword_id = ANY(${range.keywordIds}::text[])
-        AND COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed'
+        AND (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed')
         AND s.created_at >= ${range.startInclusive}::timestamptz
         AND s.created_at < ${range.endExclusive}::timestamptz
       GROUP BY k.keyword_id, stat_date

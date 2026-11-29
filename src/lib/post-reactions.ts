@@ -20,7 +20,10 @@ export function createPostReactionsHandler(dependencies: PostReactionDependencie
     const receivedAt = (dependencies.now?.() ?? new Date()).toISOString();
     try {
       const auth = await dependencies.authorize(request);
-      if (auth instanceof NextResponse) return auth;
+      if (auth instanceof NextResponse) {
+        auth.headers.set('Cache-Control', headers['Cache-Control']);
+        return auth;
+      }
       const rows = await dependencies.load(auth.deviceId);
       const seen = new Set<string>();
       const items = rows.slice(0, 50).flatMap(row => {

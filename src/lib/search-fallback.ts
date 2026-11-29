@@ -8,7 +8,7 @@ export class SearchUnavailable extends Error {
     super("Search temporarily unavailable");
   }
 }
-export function searchCacheKey(
+export function searchLeaseKey(
   query: string,
   language: string,
   limit: number,
@@ -24,50 +24,31 @@ export function searchCacheKey(
     .digest("hex");
 }
 export interface SearchGuardStore {
-  read(key: string): Promise<{ payload: unknown; ageSeconds: number } | null>;
-  write(key: string, payload: unknown): Promise<void>;
   lock(key: string): Promise<string | null>;
   unlock(key: string, owner: string): Promise<void>;
   reserve(): Promise<boolean>;
 }
-export async function guardedSearch(
+
+export async function guardedSearch<T>(
   key: string,
-  produce: () => Promise<unknown>,
+  produce: () => Promise<T>,
   store: SearchGuardStore,
-): Promise<{ payload: unknown; stale: boolean }> {
-  let cached: Awaited<ReturnType<SearchGuardStore["read"]>>;
-  try {
-    cached = await store.read(key);
-  } catch {
-    throw new SearchUnavailable(503);
-  }
-  if (cached && cached.ageSeconds < 3600)
-    return { payload: cached.payload, stale: false };
-  const stale = cached && cached.ageSeconds < 86400 ? cached : null;
+): Promise<T> {
   let owner: string | null;
   try {
     owner = await store.lock(key);
   } catch {
     throw new SearchUnavailable(503);
   }
-  if (!owner) {
-    if (stale) return { payload: stale.payload, stale: true };
-    throw new SearchUnavailable(429, 5);
-  }
+  if (!owner) throw new SearchUnavailable(429, 5);
+
   try {
-    // Recheck after acquiring the lease (another instance may have just finished).
-    const latest = await store.read(key);
-    if (latest && latest.ageSeconds < 3600)
-      return { payload: latest.payload, stale: false };
     if (!(await store.reserve())) throw new SearchUnavailable(429, 60);
-    const payload = await produce();
-    await store.write(key, payload);
-    return { payload, stale: false };
+    return await produce();
   } catch (error) {
-    if (stale) return { payload: stale.payload, stale: true };
     if (error instanceof SearchUnavailable) throw error;
     throw new SearchUnavailable(503);
   } finally {
-    await store.unlock(key, owner).catch(() => {});
+    await store.unlock(key, owner).catch(() => console.warn("[search] lease release failed"));
   }
 }

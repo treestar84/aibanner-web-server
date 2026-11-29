@@ -2,21 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   guardedSearch,
-  searchCacheKey,
+  searchLeaseKey,
   SearchUnavailable,
   type SearchGuardStore,
 } from "./search-fallback";
 
 function fixture() {
-  let cached: { payload: unknown; ageSeconds: number } | null = null;
   let locked = false;
   let reservations = 0;
   let allowed = true;
   const store: SearchGuardStore = {
-    read: async () => cached,
-    write: async (_, payload) => {
-      cached = { payload, ageSeconds: 0 };
-    },
     lock: async () => {
       if (locked) return null;
       locked = true;
@@ -32,9 +27,6 @@ function fixture() {
   };
   return {
     store,
-    stale: () => {
-      cached = { payload: "old", ageSeconds: 4000 };
-    },
     deny: () => {
       allowed = false;
     },
@@ -43,15 +35,15 @@ function fixture() {
 }
 test("search key normalizes case, unicode and spaces but separates locale/limit", () => {
   assert.equal(
-    searchCacheKey("  ＡＩ  news ", "ko", 10),
-    searchCacheKey("ai news", "ko", 10),
+    searchLeaseKey("  ＡＩ  news ", "ko", 10),
+    searchLeaseKey("ai news", "ko", 10),
   );
   assert.notEqual(
-    searchCacheKey("ai", "ko", 10),
-    searchCacheKey("ai", "en", 10),
+    searchLeaseKey("ai", "ko", 10),
+    searchLeaseKey("ai", "en", 10),
   );
 });
-test("simultaneous cache misses reserve one paid job and subsequent requests reuse it", async () => {
+test("simultaneous requests reserve only one paid job and then release the lease", async () => {
   const f = fixture();
   let calls = 0;
   const results = await Promise.allSettled(
@@ -70,29 +62,16 @@ test("simultaneous cache misses reserve one paid job and subsequent requests reu
   assert.equal(calls, 1);
   assert.equal(f.reservations(), 1);
   assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
-  assert.deepEqual(
-    await guardedSearch(
-      "key",
-      async () => {
-        throw Error("must not call");
-      },
-      f.store,
-    ),
-    { payload: "fresh", stale: false },
-  );
+  assert.equal(await guardedSearch("key", async () => "next", f.store), "next");
+  assert.equal(f.reservations(), 2);
 });
-test("exhausted budget returns stale content, or honest 429 when no cached result", async () => {
+test("exhausted budget returns 429 without running the provider", async () => {
   const f = fixture();
   f.deny();
   await assert.rejects(
-    guardedSearch("x", async () => "bad", f.store),
+    guardedSearch("x", async () => assert.fail("paid provider"), f.store),
     (e) => e instanceof SearchUnavailable && e.status === 429,
   );
-  f.stale();
-  assert.deepEqual(await guardedSearch("x", async () => "bad", f.store), {
-    payload: "old",
-    stale: true,
-  });
 });
 test("DB guard outage never calls paid provider and failure releases a lease", async () => {
   const f = fixture();
@@ -107,7 +86,7 @@ test("DB guard outage never calls paid provider and failure releases a lease", a
     SearchUnavailable,
   );
   assert.equal(
-    (await guardedSearch("x", async () => "recovered", f.store)).payload,
+    await guardedSearch("x", async () => "recovered", f.store),
     "recovered",
   );
   await assert.rejects(
@@ -118,7 +97,7 @@ test("DB guard outage never calls paid provider and failure releases a lease", a
       },
       {
         ...f.store,
-        read: async () => {
+        lock: async () => {
           throw Error("DB down");
         },
       },

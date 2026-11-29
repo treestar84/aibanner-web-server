@@ -38,6 +38,19 @@ test("unchanged JSON ordering produces identical deterministic gzip bytes/hash",
   assert.equal(first.sha256, second.sha256);
   assert.equal(validatePackedCore(first.bytes, first.sha256).schema, 1);
 });
+test("PostgreSQL Date values stay ISO strings and missing array entries remain valid JSON", () => {
+  const core = fixture();
+  const publishedAt = new Date("2026-10-13T00:10:00.125Z");
+  const data = { items: [{ publishedAt, fields: [undefined, "title"] }] };
+  core.sections.youtube = makeSection(data, publishedAt);
+  const packed = packCore(core);
+  const decoded = validatePackedCore(packed.bytes, packed.sha256);
+  assert.equal(decoded.sections.youtube.sourcePublishedAt, publishedAt.toISOString());
+  assert.deepEqual(decoded.sections.youtube.data, {
+    items: [{ publishedAt: publishedAt.toISOString(), fields: [null, "title"] }],
+  });
+  assert.equal(core.sections.youtube.revision, makeSection(decoded.sections.youtube.data, publishedAt).revision);
+});
 test("empty/dangling/checksum-corrupt packs cannot promote a manifest", () => {
   const core = fixture();
   (core.sections.community.data.indexes as Record<string, number[]>).latest = [
@@ -125,7 +138,7 @@ test("new snapshots remain private until every expected keyword is committed", (
     new URL("../pipeline/snapshot.ts", import.meta.url),
     "utf8",
   );
-  assert.match(queries, /publication_status','completed'\) = 'completed'/);
+  assert.match(queries, /publication_status',\s*'completed'\) = 'completed'/);
   assert.match(
     queries,
     /COUNT\(\*\) FROM keywords WHERE snapshot_id=\$\{snapshotId\}\) = \$\{expectedCount\}/,

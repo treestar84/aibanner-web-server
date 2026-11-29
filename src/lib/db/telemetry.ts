@@ -98,6 +98,28 @@ export async function recordClientErrors(
   items: ClientErrorItem[],
 ): Promise<number> {
   await ensureTelemetryTables();
+  if (process.env.TELEMETRY_BATCH_WRITES_ENABLED === "1") return writeClientErrorBatch(meta, items);
+  let accepted = 0;
+  for (const item of items) {
+    await sql`
+      INSERT INTO client_error_groups (
+        day, fingerprint, app_version, platform, os_version, device_model,
+        message, sample_stack, is_fatal, count
+      ) VALUES (
+        CURRENT_DATE, ${item.fingerprint}, ${meta.appVersion}, ${meta.platform},
+        ${meta.osVersion}, ${meta.deviceModel}, ${item.message}, ${item.stack},
+        ${item.isFatal}, ${item.count}
+      )
+      ON CONFLICT (day, fingerprint, app_version) DO UPDATE SET
+        count = client_error_groups.count + EXCLUDED.count,
+        is_fatal = client_error_groups.is_fatal OR EXCLUDED.is_fatal,
+        last_seen_at = NOW()`;
+    accepted += 1;
+  }
+  return accepted;
+}
+
+async function writeClientErrorBatch(meta: ClientMeta, items: ClientErrorItem[]): Promise<number> {
   if (!items.length) return 0;
   const payload = JSON.stringify(
     items.map((item) => ({
@@ -113,8 +135,10 @@ export async function recordClientErrors(
       day, fingerprint, app_version, platform, os_version, device_model,
       message, sample_stack, is_fatal, count
     ) SELECT CURRENT_DATE, fingerprint, ${meta.appVersion}, ${meta.platform},
-      ${meta.osVersion}, ${meta.deviceModel}, (array_agg(message))[1], (array_agg(stack))[1], BOOL_OR(fatal), SUM(count)
-    FROM jsonb_to_recordset(${payload}::jsonb) AS batch(fingerprint text, message text, stack text, fatal boolean, count bigint)
+      ${meta.osVersion}, ${meta.deviceModel}, (array_agg(message ORDER BY position))[1], (array_agg(stack ORDER BY position))[1], BOOL_OR(fatal), SUM(count)
+    FROM ROWS FROM (
+      jsonb_to_recordset(${payload}::jsonb) AS (fingerprint text, message text, stack text, fatal boolean, count bigint)
+    ) WITH ORDINALITY AS batch(fingerprint, message, stack, fatal, count, position)
     GROUP BY fingerprint
     ON CONFLICT (day, fingerprint, app_version) DO UPDATE SET
       count = client_error_groups.count + EXCLUDED.count,
@@ -130,6 +154,22 @@ export async function recordAnalyticsEvents(
   items: AnalyticsEventItem[],
 ): Promise<number> {
   await ensureTelemetryTables();
+  if (process.env.TELEMETRY_BATCH_WRITES_ENABLED === "1") return writeAnalyticsBatch(meta, items);
+  await sql`
+    INSERT INTO analytics_client_daily (day, client_id, platform, app_version)
+    VALUES (CURRENT_DATE, ${meta.clientId}, ${meta.platform}, ${meta.appVersion})
+    ON CONFLICT (day, client_id) DO NOTHING`;
+  for (const item of items) {
+    await sql`
+      INSERT INTO analytics_event_daily (day, name, app_version, count)
+      VALUES (CURRENT_DATE, ${item.name}, ${meta.appVersion}, ${item.count})
+      ON CONFLICT (day, name, app_version) DO UPDATE SET
+        count = analytics_event_daily.count + EXCLUDED.count`;
+  }
+  return items.length;
+}
+
+async function writeAnalyticsBatch(meta: ClientMeta, items: AnalyticsEventItem[]): Promise<number> {
   await sql`
     WITH client AS (
       INSERT INTO analytics_client_daily (day, client_id, platform, app_version)

@@ -1,8 +1,8 @@
 import { contentBundlesEnabled } from "@/lib/deferred-rollout";
-import { safeFetchBytes } from "../safe-fetch";
+import { readLimitedBody, safeFetchBytes } from "../safe-fetch";
 import { randomUUID } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { BlobNotFoundError, head, put } from "@vercel/blob";
+import { get, put } from "@vercel/blob";
 import { sql } from "@/lib/db/client";
 import {
   getActiveManualKeywordIds,
@@ -152,20 +152,25 @@ async function fetchJson(url: string): Promise<Record<string, unknown>> {
 async function previous(
   lang: "ko" | "en",
 ): Promise<{ core?: ContentCore; manifest?: ContentManifest; etag?: string }> {
-  try {
-    const blob = await head(`app-content/v1/${lang}/latest.json`);
-    const manifestBytes = await safeFetchBytes(blob.url, { timeoutMs: 10000, maxBytes: 256 * 1024 });
-    const manifest = JSON.parse(manifestBytes.bytes.toString("utf8")) as ContentManifest;
-    const coreUrl = new URL(manifest.core.path, blob.url);
-    if (coreUrl.origin !== new URL(blob.url).origin) throw new Error("Unexpected core origin");
-    const packed = await safeFetchBytes(coreUrl.href, { timeoutMs: 10000, maxBytes: 1024 * 1024 });
-    const core = validatePackedCore(packed.bytes, manifest.core.sha256);
-    return { core, manifest, etag: blob.etag };
-  } catch (error) {
-    // 새 설치의 NotFound만 허용. 기타 장애에서는 기존 pointer를 덮지 않는다.
-    if (error instanceof BlobNotFoundError) return {};
-    throw error;
+  const result = await get(`app-content/v1/${lang}/latest.json`, {
+    access: "public",
+    abortSignal: AbortSignal.timeout(10_000),
+  });
+  if (!result) return {};
+  if (result.statusCode !== 200 || !result.blob.etag) throw new Error("Manifest metadata unavailable");
+
+  // Use the ETag paired with these bytes. A separate metadata read can race with a cached manifest.
+  const manifestBytes = await readLimitedBody({ headers: result.headers, body: result.stream }, 256 * 1024);
+  const manifest = JSON.parse(manifestBytes.toString("utf8")) as ContentManifest;
+  if (manifest.schema !== 1 || manifest.lang !== lang || !Number.isFinite(Date.parse(manifest.publishedAt))) {
+    throw new Error("Invalid manifest");
   }
+  const coreUrl = new URL(manifest.core.path, result.blob.url);
+  if (coreUrl.origin !== new URL(result.blob.url).origin) throw new Error("Unexpected core origin");
+  const packed = await safeFetchBytes(coreUrl.href, { timeoutMs: 10_000, maxBytes: 1024 * 1024 });
+  const core = validatePackedCore(packed.bytes, manifest.core.sha256);
+  if (core.lang !== lang) throw new Error("Invalid core language");
+  return { core, manifest, etag: result.blob.etag };
 }
 
 /** 요청 시 조립하지 않는다. 완료된 크론 발행에서만 실행된다. */
@@ -503,7 +508,8 @@ export async function publishContentMedia() {
   const updated: string[] = [];
   for (const lang of ["ko", "en"] as const) {
     const state = lang === "ko" ? ko : await previous(lang);
-    if (!state.manifest || !state.etag) continue;
+    if (!state.manifest || !state.etag ||
+        state.manifest.publishedAt !== ko.manifest.publishedAt) continue;
     const media: NonNullable<ContentManifest["media"]> = {};
     for (const [index, name] of ["mobileLite", "wifiRich"].entries()) {
       const pack = packs[index];

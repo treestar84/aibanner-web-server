@@ -3,7 +3,7 @@ import {
   snapshotPublicationEnabled,
   uploadResourceGuardsEnabled,
 } from "@/lib/deferred-rollout";
-import { getLatestSnapshotWithKeywords } from "@/lib/db/queries";
+import { assertSnapshotPublicationSchema, getLatestSnapshotWithKeywords } from "@/lib/db/queries";
 import { acquireLease, pruneResourceGuards, releaseLease } from "@/lib/db/resource-guards";
 import { latestDueSlot, resolveScheduleUtc } from "@/lib/pipeline/schedule";
 import { publishContentBundles } from "@/lib/content/publisher";
@@ -55,13 +55,23 @@ export async function GET(req: NextRequest) {
     });
   }
   try {
+    try {
+      await assertSnapshotPublicationSchema();
+    } catch {
+      return NextResponse.json({ error: "Pipeline publication schema unavailable" }, { status: 503 });
+    }
     await pruneResourceGuards().catch((error) => console.error("[cron/guards-prune]", error));
-    if (!runRetention && req.nextUrl.searchParams.get("due") === "1") {
+    if (req.nextUrl.searchParams.get("due") === "1") {
       const latest = await getLatestSnapshotWithKeywords(mode);
       const due = latestDueSlot(new Date(), resolveScheduleUtc(mode));
       if (latest && new Date(latest.updated_at_utc) >= due) {
+        const tier = await runScheduledTierDemotion(runRetention);
+        const retention = await runScheduledRetention(runRetention);
         const contentPublication = await publishAfterSnapshot(mode);
-        return NextResponse.json({ ok: true, skipped: "already_current", contentPublication });
+        return NextResponse.json({
+          ok: true, skipped: "already_current", retentionExecuted: runRetention,
+          ...tier, ...retention, contentPublication,
+        });
       }
     }
     return await runSnapshotCron(mode, runRetention, true);
@@ -114,41 +124,17 @@ async function runSnapshotCron(mode: PipelineMode, runRetention: boolean, publis
     console.error("[cron/post-survival-points]", batchErr);
   }
 
-  let tierDemotionCount: number | null = null;
-  let tierDemotionError: string | null = null;
-  if (runRetention) {
-    try {
-      tierDemotionCount = await runTierDemotionBatch();
-    } catch (batchErr) {
-      tierDemotionError = String(batchErr);
-      console.error("[cron/tier-demotion]", batchErr);
-    }
-  }
+  const tier = await runScheduledTierDemotion(runRetention);
 
   try {
     const result = await runSnapshotPipeline({ mode });
 
-    const contentPublication = publish ? await publishAfterSnapshot(mode) : undefined;
     if (!publish && (searchResourceGuardsEnabled() || uploadResourceGuardsEnabled())) {
       await pruneResourceGuards().catch((error) => console.error("[cron/guards-prune]", error));
     }
 
-    let retention: RetentionRunResult | null = null;
-    let retentionError: string | null = null;
-
-    if (runRetention) {
-      try {
-        retention = await runRetentionPolicy();
-      } catch (retentionErr) {
-        retentionError = String(retentionErr);
-        console.error("[cron/retention]", retentionErr);
-      }
-      try {
-        await pruneTelemetry();
-      } catch (pruneErr) {
-        console.error("[cron/telemetry-prune]", pruneErr);
-      }
-    }
+    const retention = await runScheduledRetention(runRetention);
+    const contentPublication = publish ? await publishAfterSnapshot(mode) : undefined;
 
     const durationMs = Date.now() - startedAt;
     return NextResponse.json({
@@ -160,14 +146,12 @@ async function runSnapshotCron(mode: PipelineMode, runRetention: boolean, publis
       reusedCount: result.reusedCount,
       newCount: result.keywordCount - result.reusedCount,
       retentionExecuted: runRetention,
-      retention,
-      retentionError,
+      ...retention,
       youtube: youtubeResult,
       youtubeError,
       postSurvivalCount,
       postSurvivalError,
-      tierDemotionCount,
-      tierDemotionError,
+      ...tier,
       durationMs,
     });
   } catch (err) {
@@ -177,6 +161,40 @@ async function runSnapshotCron(mode: PipelineMode, runRetention: boolean, publis
       { status: 500 }
     );
   }
+}
+
+async function runScheduledTierDemotion(runRetention: boolean) {
+  let tierDemotionCount: number | null = null;
+  let tierDemotionError: string | null = null;
+  if (runRetention) {
+    try {
+      tierDemotionCount = await runTierDemotionBatch();
+    } catch (batchErr) {
+      tierDemotionError = String(batchErr);
+      console.error("[cron/tier-demotion]", batchErr);
+    }
+  }
+  return { tierDemotionCount, tierDemotionError };
+}
+
+async function runScheduledRetention(runRetention: boolean) {
+  let retention: RetentionRunResult | null = null;
+  let retentionError: string | null = null;
+
+  if (runRetention) {
+    try {
+      retention = await runRetentionPolicy();
+    } catch (retentionErr) {
+      retentionError = String(retentionErr);
+      console.error("[cron/retention]", retentionErr);
+    }
+    try {
+      await pruneTelemetry();
+    } catch (pruneErr) {
+      console.error("[cron/telemetry-prune]", pruneErr);
+    }
+  }
+  return { retention, retentionError };
 }
 
 // Vercel Cron은 POST도 지원

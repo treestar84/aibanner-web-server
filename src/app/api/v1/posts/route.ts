@@ -1,4 +1,4 @@
-import { uploadResourceGuardsEnabled } from "@/lib/deferred-rollout";
+import { uploadOwnershipEnforcementEnabled } from "@/lib/deferred-rollout";
 import { ownsUploadedImage } from "@/lib/image-upload";
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "@/lib/db/client";
@@ -47,7 +47,7 @@ export async function POST(req: NextRequest) {
     // imageUrl은 반드시 우리 업로드 엔드포인트가 돌려준 Blob URL이어야 한다.
     // 그러지 않으면 MIME/용량 검사를 다 우회해 임의 외부 이미지를 피드에 심을 수 있다.
     const imageUrl = typeof body?.imageUrl === "string" ? body.imageUrl.trim() : "";
-    if (imageUrl && (!isAllowedBlobImageUrl(imageUrl) || (uploadResourceGuardsEnabled() && !(await ownsUploadedImage(imageUrl, deviceId))))) {
+    if (imageUrl && (!isAllowedBlobImageUrl(imageUrl) || (uploadOwnershipEnforcementEnabled() && !(await ownsUploadedImage(imageUrl, deviceId))))) {
       return NextResponse.json(
         { error: "imageUrl must be an image uploaded via /api/v1/posts/upload-image" },
         { status: 400 },

@@ -1,10 +1,10 @@
 import { searchResourceGuardsEnabled } from "@/lib/deferred-rollout";
 import {
   guardedSearch,
-  searchCacheKey,
+  searchLeaseKey,
   SearchUnavailable,
 } from "@/lib/search-fallback";
-import { searchGuardStore } from "@/lib/db/search-cache";
+import { searchGuardStore } from "@/lib/db/search-guard";
 import { NextRequest, NextResponse } from "next/server";
 import {
   getActiveManualKeywordIds,
@@ -140,7 +140,7 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Tavily fallback: shared cache and atomic daily budget across instances.
+    // The shared guard stores reservations and leases. Search responses are never persisted here.
     const produceFallback = async () => {
       const tavilySources = await collectSources(q);
       const fallbackGroups = SOURCE_TYPES.map((type) => ({
@@ -213,14 +213,9 @@ export async function GET(req: NextRequest) {
         headers: { "Cache-Control": cacheControlByMode("realtime", "search") },
       });
     }
-    const fallback = await guardedSearch(searchCacheKey(q, lang, limit), produceFallback, searchGuardStore);
-    return NextResponse.json(fallback.payload, {
-      headers: {
-        "Cache-Control": fallback.stale
-          ? "no-store"
-          : cacheControlByMode("realtime", "search"),
-        "X-Search-Cache": fallback.stale ? "stale" : "fresh",
-      },
+    const payload = await guardedSearch(searchLeaseKey(q, lang, limit), produceFallback, searchGuardStore);
+    return NextResponse.json(payload, {
+      headers: { "Cache-Control": cacheControlByMode("realtime", "search") },
     });
   } catch (err) {
     if (err instanceof SearchUnavailable)

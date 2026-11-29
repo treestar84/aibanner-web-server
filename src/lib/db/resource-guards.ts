@@ -42,7 +42,6 @@ export async function releaseLease(key: string, owner: string): Promise<void> {
 export async function pruneResourceGuards(): Promise<void> {
   await sql.transaction([
     sql`DELETE FROM resource_budget WHERE day < CURRENT_DATE - 7`,
-    sql`DELETE FROM search_result_cache WHERE refreshed_at < NOW() - INTERVAL '2 days'`,
     sql`DELETE FROM resource_lease WHERE expires_at < NOW() - INTERVAL '1 day'`,
   ]);
 }

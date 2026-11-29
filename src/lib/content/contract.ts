@@ -33,6 +33,7 @@ export interface ContentManifest {
   >;
 }
 export function stableJson(value: unknown): string {
+  if (value instanceof Date) return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
   if (value && typeof value === "object")
     return `{${Object.entries(value)
@@ -40,20 +41,21 @@ export function stableJson(value: unknown): string {
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`)
       .join(",")}}`;
-  return JSON.stringify(value);
+  return JSON.stringify(value) ?? "null";
 }
 export function hashBytes(value: Uint8Array | string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 export function makeSection(
   data: Record<string, unknown>,
-  sourcePublishedAt: string,
+  sourcePublishedAt: string | Date,
 ): ContentSection {
-  if (!Number.isFinite(Date.parse(sourcePublishedAt)))
+  const publicationDate = new Date(sourcePublishedAt);
+  if (!Number.isFinite(publicationDate.getTime()))
     throw new Error("Invalid source publication time");
   return {
     revision: hashBytes(stableJson(data)),
-    sourcePublishedAt,
+    sourcePublishedAt: publicationDate.toISOString(),
     status: "fresh",
     data,
   };
