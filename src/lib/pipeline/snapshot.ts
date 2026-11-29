@@ -1,3 +1,4 @@
+import { snapshotPublicationEnabled } from "@/lib/deferred-rollout";
 import { collectRssItems } from "./rss";
 import { collectHnItems } from "./hn_source";
 import { collectGdeltItems } from "./gdelt_source";
@@ -32,12 +33,14 @@ import { batchExtractOgImages } from "./og-parser";
 import { determinePrimaryType, pickPrimarySource } from "./source_category";
 import { resolveScheduleUtc, type ScheduleSlot } from "./schedule";
 import {
+  applySearchInterestDeltas,
   buildKeywordPolicyMap,
   calculateKeywordPolicyDelta,
   calculateStabilityDelta,
   suppressVersionFamilyDuplicates,
   type RankingHistoryStats,
 } from "./ranking_policy";
+import { getSearchInterest, resolveDatalabConfig } from "./naver_datalab";
 import {
   applyInternalDelta,
   applyManualKeywordPriority,
@@ -56,6 +59,7 @@ import { buildRankingQualityCandidate } from "./snapshot_quality_adapter";
 import { normalizeManualKeywordLookupKey } from "@/lib/manual-keywords";
 import {
   insertSnapshot,
+  completeSnapshot,
   deleteSnapshotIfEmpty,
   insertKeyword,
   insertSource,
@@ -1119,10 +1123,43 @@ async function runSnapshotPipelineInternal(
     })
     .sort((a, b) => b.score.total - a.score.total);
 
+  // 네이버 데이터랩 검색 관심도 보정.
+  // "실시간" 탭이 표본 1~2건짜리 소스만으로 순위를 매겨 노이즈에 취약한 문제를
+  // 보완하되, 발굴 단계에는 절대 관여하지 않는다 — 이미 스코어링을 마친 상위
+  // M개만 조회 대상으로 잘라 그 제약을 코드 레벨에서 강제한다.
+  const datalabConfig = resolveDatalabConfig();
+  const topCandidateSurfaces = rankedWithStability
+    .slice(0, datalabConfig.candidateLimit)
+    .map((item) => item.keyword.keyword);
+  let searchInterestByKeyword = new Map<string, number>();
+  if (mode === "realtime" && datalabConfig.enabled && topCandidateSurfaces.length > 0) {
+    try {
+      searchInterestByKeyword = await getSearchInterest(topCandidateSurfaces, {
+        config: datalabConfig,
+      });
+    } catch (error) {
+      // getSearchInterest는 내부에서 모든 실패를 삼키도록 만들었지만, 파이프라인
+      // 전체가 외부 API에 인질로 잡히는 일이 없도록 호출부에서도 방어한다.
+      // 빈 맵 → 모든 델타 0 → 기존 랭킹 그대로.
+      console.warn("[snapshot] search interest lookup failed", error);
+    }
+  }
+  const searchInterestDeltaByKeywordId = new Map<string, number>();
+  const rankedWithSearchInterest = datalabConfig.applyRanking && searchInterestByKeyword.size > 0
+    ? applySearchInterestDeltas(rankedWithStability, searchInterestByKeyword, searchInterestDeltaByKeywordId)
+    : rankedWithStability;
+  const boostedCount = [...searchInterestDeltaByKeywordId.values()].filter(
+    (delta) => delta !== 0
+  ).length;
+  if (mode === "realtime" && datalabConfig.enabled) console.log(
+    `[snapshot] Search interest: looked up ${topCandidateSurfaces.length} candidates, ` +
+      `${searchInterestByKeyword.size} with data, ${boostedCount} boosted`
+  );
+
   const qualityFlags = parseRankingQualityFlags();
   const qualityDeltaByKeywordId = new Map<string, number>();
   const qualityReasonsByKeywordId = new Map<string, readonly string[]>();
-  const rankedWithQuality = rankedWithStability
+  const rankedWithQuality = rankedWithSearchInterest
     .map((item) => {
       const isManual = keywordLookupKeys(item).some((key) =>
         activeManualKeywordKeySet.has(key)
@@ -1344,6 +1381,13 @@ async function runSnapshotPipelineInternal(
     throw new Error(
       `[snapshot] No keywords were persisted for snapshot ${snapshotId} (deletedEmptySnapshot=${deleted}).`
     );
+  }
+
+  if (snapshotPublicationEnabled()) {
+    if (keywordCount + lightweightCount !== finalRanked.length) {
+      throw new Error("Snapshot persistence was incomplete");
+    }
+    await completeSnapshot(snapshotId, finalRanked.length);
   }
 
   const elapsedMs = Date.now() - startedAt;

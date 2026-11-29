@@ -55,3 +55,28 @@ test("schema defines a partial index over only not-yet-awarded survival posts", 
     /CREATE INDEX IF NOT EXISTS idx_expert_picks_survival_pending\s*\n\s*ON expert_picks\(created_at\)\s*\n\s*WHERE point_awarded_survival = FALSE AND author_type = 'user' AND status = 'visible';/,
   );
 });
+
+test("schema defines keyword_search_interest keyed by (keyword_text, interest_date)", () => {
+  assert.match(
+    schemaSource,
+    /CREATE TABLE IF NOT EXISTS keyword_search_interest/,
+  );
+  assert.match(schemaSource, /keyword_text\s+TEXT\s+NOT NULL/);
+  assert.match(schemaSource, /interest_date\s+DATE\s+NOT NULL/);
+  assert.match(schemaSource, /ratio\s+NUMERIC\(6,3\)\s+NOT NULL/);
+  assert.match(
+    schemaSource,
+    /fetched_at\s+TIMESTAMPTZ\s+NOT NULL DEFAULT now\(\)/,
+  );
+  assert.match(
+    schemaSource,
+    /PRIMARY KEY \(keyword_text, interest_date\)/,
+  );
+});
+
+test("schema indexes keyword_search_interest by fetched_at for the daily cache lookup", () => {
+  assert.match(
+    schemaSource,
+    /CREATE INDEX IF NOT EXISTS idx_keyword_search_interest_fetched_at\s+ON keyword_search_interest \(keyword_text, fetched_at DESC\)/,
+  );
+});

@@ -12,6 +12,8 @@
     "db:migrate": "npx tsx scripts/db/migrate.ts",
     "admin:hash": "node scripts/admin/generate-admin-password-hash.mjs",
     "admin:replay-ranking": "npx tsx scripts/admin/replay-ranking-snapshot.ts",
+    "db:migrate:content": "tsx scripts/db/migrate-content.ts",
+    "db:migrate:guards": "tsx scripts/db/migrate-resource-guards.ts",
     "db:migrate:receipts": "tsx scripts/db/migrate-receipts.ts"
   },
   "dependencies": {
@@ -19,6 +21,7 @@
     "@tavily/core": "^0.3.0",
     "@vercel/blob": "^2.8.0",
     "cheerio": "^1.0.0",
+    "fflate": "0.8.3",
     "google-auth-library": "^11.0.2",
     "ipaddr.js": "2.2.0",
     "mcp-handler": "1.1.0",

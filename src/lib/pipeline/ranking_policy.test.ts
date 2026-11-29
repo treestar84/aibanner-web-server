@@ -5,6 +5,8 @@ import type { NormalizedKeyword } from "@/lib/pipeline/keywords";
 import {
   buildKeywordPolicyMap,
   calculateKeywordPolicyDelta,
+  calculateSearchInterestDelta,
+  applySearchInterestDeltas,
   calculateStabilityDelta,
   classifyVersionKind,
   suppressVersionFamilyDuplicates,
@@ -204,4 +206,96 @@ test("calculateStabilityDelta rewards persistent incumbents and penalizes weak n
 
   assert.ok(incumbentDelta > 0);
   assert.ok(weakNewDelta < 0);
+});
+
+test("calculateSearchInterestDelta treats missing search interest as no signal, not a penalty", () => {
+  assert.equal(calculateSearchInterestDelta(undefined), 0);
+  assert.equal(calculateSearchInterestDelta(null), 0);
+  assert.equal(calculateSearchInterestDelta(Number.NaN), 0);
+});
+
+test("calculateSearchInterestDelta scales proportionally and never penalizes", () => {
+  assert.equal(calculateSearchInterestDelta(0), 0);
+  assert.equal(calculateSearchInterestDelta(0.5), 0.025);
+  assert.equal(calculateSearchInterestDelta(1), 0.05);
+  assert.ok(calculateSearchInterestDelta(0.8) > calculateSearchInterestDelta(0.3));
+});
+
+test("calculateSearchInterestDelta clamps out-of-range ratios to the ±0.05 band", () => {
+  // 데이터랩은 0~100 상대 지수라 0~1 스케일을 벗어날 일은 없지만,
+  // 잘못된 값이 흘러들어와도 기존 policy/stability delta 크기를 넘지 못하게 막는다.
+  assert.equal(calculateSearchInterestDelta(5), 0.05);
+  assert.equal(calculateSearchInterestDelta(-3), 0);
+});
+
+test("applySearchInterestDeltas reorders on interest and records the applied delta per keyword", () => {
+  const items = [
+    { keyword: buildKeyword("a", "A", [0]), score: { internal: 0, total: 0.50 } },
+    { keyword: buildKeyword("b", "B", [0]), score: { internal: 0, total: 0.48 } },
+  ];
+  const applied = new Map<string, number>();
+
+  const result = applySearchInterestDeltas(
+    items,
+    new Map([["B", 1]]),
+    applied
+  );
+
+  assert.deepEqual(
+    result.map((item) => item.keyword.keywordId),
+    ["b", "a"],
+    "검색 관심도가 높은 B가 0.02 차이를 뒤집고 올라와야 한다"
+  );
+  assert.equal(applied.get("b"), 0.05);
+  assert.equal(applied.get("a"), 0);
+  assert.equal(result[0].score.total, 0.53);
+  assert.equal(result[0].score.internal, 0.05);
+  // 관심도 신호가 없는 A는 점수가 손대지 않은 채 그대로여야 한다
+  assert.equal(result[1].score.total, 0.5);
+  assert.equal(result[1].score.internal, 0);
+});
+
+test("applySearchInterestDeltas with an empty map leaves every score and the order untouched", () => {
+  const items = [
+    { keyword: buildKeyword("a", "A", [0]), score: { internal: 0.1, total: 0.50 } },
+    { keyword: buildKeyword("b", "B", [0]), score: { internal: 0, total: 0.48 } },
+    { keyword: buildKeyword("c", "C", [0]), score: { internal: -0.2, total: 0.31 } },
+  ];
+  const applied = new Map<string, number>();
+
+  const result = applySearchInterestDeltas(items, new Map(), applied);
+
+  assert.deepEqual(
+    result.map((item) => item.keyword.keywordId),
+    ["a", "b", "c"],
+    "getSearchInterest가 실패해 빈 맵이 오면 기존 랭킹이 그대로 유지되어야 한다"
+  );
+  assert.deepEqual(
+    result.map((item) => item.score.total),
+    [0.5, 0.48, 0.31]
+  );
+  assert.deepEqual(
+    result.map((item) => item.score.internal),
+    [0.1, 0, -0.2],
+    "delta 0은 기존 internal 누적값을 건드리지 않아야 한다"
+  );
+  assert.deepEqual([...applied.values()], [0, 0, 0]);
+});
+
+test("applySearchInterestDeltas matches by keyword surface, matching what getSearchInterest was asked for", () => {
+  const items = [
+    { keyword: buildKeyword("claude_code", "Claude Code", [0]), score: { internal: 0, total: 0.4 } },
+  ];
+
+  const result = applySearchInterestDeltas(
+    items,
+    new Map([["claude_code", 1]]),
+    new Map()
+  );
+
+  assert.equal(
+    result[0].score.total,
+    0.4,
+    "맵 키는 keywordId가 아니라 데이터랩에 실제로 보낸 표면형이어야 한다"
+  );
 });

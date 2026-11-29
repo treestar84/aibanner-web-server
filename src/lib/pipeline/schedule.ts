@@ -79,3 +79,11 @@ export function scheduleUtcToKstStrings(scheduleUtc: ScheduleSlot[]): string[] {
 export function scheduleKstForMode(mode?: PipelineMode): string[] {
   return scheduleUtcToKstStrings(resolveScheduleUtc(mode));
 }
+
+/** Most recent intended slot, including yesterday before the first slot. */
+export function latestDueSlot(now = new Date(), schedule = resolveScheduleUtc()): Date {
+  const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const candidates = [-1, 0].flatMap(day => schedule.map(slot =>
+    today + day * 86400000 + (slot.hour * 60 + slot.minute) * 60000));
+  return new Date(Math.max(...candidates.filter(time => time <= now.getTime())));
+}

@@ -12,7 +12,7 @@ test("cron requires a configured CRON_SECRET and a matching bearer token", () =>
 
 // I3: 두 배치 함수는 구현만 되어 있고 어디서도 호출되지 않아 실제로는
 // 한 번도 돌지 않았다. 이 크론 라우트가 유일한 주기 실행 진입점이다.
-test("cron invokes the post-survival points batch on every run", () => {
+test("cron invokes the post-survival points batch on every collection run", () => {
   assert.match(routeSource, /from "@\/lib\/pipeline\/tier-demotion"/);
   assert.match(routeSource, /await runPostSurvivalPointsBatch\(\)/);
   // retention 게이트 밖에서 돌아야 한다 — 하루 1회로 묶으면 24시간 생존
@@ -39,7 +39,8 @@ test("neither community batch can take down the whole cron run", () => {
   assert.match(routeSource, /console\.error\("\[cron\/post-survival-points\]", batchErr\)/);
   assert.match(routeSource, /console\.error\("\[cron\/tier-demotion\]", batchErr\)/);
   assert.match(routeSource, /postSurvivalError,/);
-  assert.match(routeSource, /tierDemotionError,/);
+  assert.match(routeSource, /return \{ tierDemotionCount, tierDemotionError \}/);
+  assert.match(routeSource, /\.\.\.tier,/);
 });
 
 test("batch results are reported back in the cron response for observability", () => {

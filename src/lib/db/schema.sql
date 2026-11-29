@@ -46,6 +46,26 @@ CREATE TABLE IF NOT EXISTS keywords (
 CREATE INDEX IF NOT EXISTS idx_keywords_snapshot_rank
   ON keywords(snapshot_id, rank);
 
+-- 네이버 데이터랩 검색어트렌드 관심도 지수 보관 테이블.
+-- 두 가지 역할을 겸한다:
+--   1) 캐시 — 크론이 하루 4회 독립 프로세스로 돌기 때문에 인메모리 캐시로는
+--      같은 날 같은 키워드를 4번 조회하는 낭비를 막을 수 없다. fetched_at으로
+--      "오늘 이미 조회했는지"를 판단해 외부 호출을 건너뛴다.
+--   2) 이력 — 응답 1회에 30일 구간 전체가 딸려오고 구간 길이는 쿼터 소진량과
+--      무관하므로, 받은 날짜를 전부 저장해 추가 비용 없이 시계열을 쌓는다.
+-- ratio는 절대 검색 횟수가 아니라 구간 내 최고점 기준 0~100 상대 지수이므로,
+-- 재가공(0~1 스케일 등)은 저장이 아니라 조회 시점에 한다.
+CREATE TABLE IF NOT EXISTS keyword_search_interest (
+  keyword_text   TEXT NOT NULL,
+  interest_date  DATE NOT NULL,
+  ratio          NUMERIC(6,3) NOT NULL,
+  fetched_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (keyword_text, interest_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_keyword_search_interest_fetched_at
+  ON keyword_search_interest (keyword_text, fetched_at DESC);
+
 -- ============================================================
 -- keyword_aliases: 정규화 결과 (aliases → canonical)
 -- ============================================================
@@ -139,8 +159,6 @@ ALTER TABLE keywords ADD COLUMN IF NOT EXISTS top_source_title_ko TEXT;
 ALTER TABLE keywords ADD COLUMN IF NOT EXISTS top_source_title_en TEXT;
 ALTER TABLE keywords ADD COLUMN IF NOT EXISTS score_velocity FLOAT NOT NULL DEFAULT 0;
 ALTER TABLE keywords ADD COLUMN IF NOT EXISTS score_engagement FLOAT NOT NULL DEFAULT 0;
-ALTER TABLE snapshot_candidates ADD COLUMN IF NOT EXISTS score_engagement REAL DEFAULT 0;
-ALTER TABLE ranking_weights ADD COLUMN IF NOT EXISTS w_engagement REAL NOT NULL DEFAULT 0.22;
 
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS title_ko TEXT;
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS title_en TEXT;
@@ -415,6 +433,7 @@ CREATE TABLE IF NOT EXISTS snapshot_candidates (
   PRIMARY KEY (snapshot_id, keyword_normalized)
 );
 
+ALTER TABLE snapshot_candidates ADD COLUMN IF NOT EXISTS score_engagement REAL DEFAULT 0;
 ALTER TABLE snapshot_candidates ADD COLUMN IF NOT EXISTS policy_delta REAL DEFAULT 0;
 ALTER TABLE snapshot_candidates ADD COLUMN IF NOT EXISTS stability_delta REAL DEFAULT 0;
 ALTER TABLE snapshot_candidates ADD COLUMN IF NOT EXISTS manual_delta REAL DEFAULT 0;
@@ -439,6 +458,7 @@ CREATE TABLE IF NOT EXISTS ranking_weights (
   updated_at  TIMESTAMPTZ DEFAULT NOW()
 );
 
+ALTER TABLE ranking_weights ADD COLUMN IF NOT EXISTS w_engagement REAL NOT NULL DEFAULT 0.22;
 INSERT INTO ranking_weights (id) VALUES (1) ON CONFLICT DO NOTHING;
 
 -- ============================================================
@@ -498,6 +518,13 @@ ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAU
 
 CREATE INDEX IF NOT EXISTS idx_expert_picks_enabled_sort
   ON expert_picks(enabled, sort_order DESC, created_at DESC);
+
+-- Columns used by the indexes below, including on a fresh database.
+ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS author_type TEXT NOT NULL DEFAULT 'editor';
+ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS author_device_id TEXT;
+ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'visible';
+-- Task 3 point-wiring fix: post_survived_24h 포인트 중복 지급 방지 플래그
+ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS point_awarded_survival BOOLEAN NOT NULL DEFAULT FALSE;
 
 -- 2026-09-13 스케일 점검: 게시 빈도 게이트(posts/route.ts)와 /posts/mine이
 -- author_device_id로 매 요청 필터링하는데 인덱스가 없어 사용자 글이 쌓일수록
@@ -628,9 +655,6 @@ CREATE INDEX IF NOT EXISTS idx_content_like_events_created_at
   ON content_like_events(created_at);
 
 -- 커뮤니티 게시판 확장 (2026-08-28)
-ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS author_type TEXT NOT NULL DEFAULT 'editor';
-ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS author_device_id TEXT;
-ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'visible';
 ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS report_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE expert_picks ALTER COLUMN title_ko DROP NOT NULL;
 
@@ -685,9 +709,6 @@ CREATE TABLE IF NOT EXISTS moderation_log (
   created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Task 3 point-wiring fix: post_survived_24h 포인트 중복 지급 방지 플래그
-ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS point_awarded_survival BOOLEAN NOT NULL DEFAULT FALSE;
-
 -- I4 fix: 일일 포인트 상한 check-then-insert 경합의 DB 레벨 백스톱.
 -- points-ledger.ts의 awardPoints는 카운트·합산·삽입을 CTE 하나로 묶어 왕복
 -- 사이의 경합 창을 없앴지만, 단일 문장도 READ COMMITTED이라 정확히 동시에
@@ -703,6 +724,12 @@ ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS point_awarded_survival BOOLEAN
 CREATE UNIQUE INDEX IF NOT EXISTS uq_point_ledger_once_per_day
   ON point_ledger(device_id, action, day_bucket)
   WHERE action IN ('attendance');
+
+-- 완료되기 전 스냅샷이 공개 latest를 앞지르지 않게 한다. 기존 발행본은 호환 유지.
+ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS publication_status TEXT NOT NULL DEFAULT 'completed';
+CREATE TABLE IF NOT EXISTS content_publish_leases (
+  name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL
+);
 
 -- 2026-10-20 영수증·flying: 앱이 발행한 트렌드 영수증과 공개 링크(/r/{code}) 열람,
 -- 앱 내 공유·복사 행동을 모아 사용자별 flying 수치를 만든다.
@@ -736,3 +763,17 @@ CREATE INDEX IF NOT EXISTS idx_flying_shares_device_day ON flying_shares(device_
 -- 2026-10-20 영수증에 담긴 글의 키(발행 순서). 공개 페이지가 삭제·숨김된
 -- 커뮤니티 글을 가리는 데 쓴다.
 ALTER TABLE receipts ADD COLUMN IF NOT EXISTS content_keys TEXT[] NOT NULL DEFAULT '{}';
+
+-- Shared cost, concurrency and uploaded-image ownership guards.
+CREATE TABLE IF NOT EXISTS resource_budget (
+  bucket TEXT NOT NULL, day DATE NOT NULL, used BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (bucket, day)
+);
+CREATE TABLE IF NOT EXISTS resource_lease (
+  key TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE IF NOT EXISTS uploaded_images (
+  url TEXT PRIMARY KEY, owner TEXT NOT NULL, bytes INTEGER NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS uploaded_images_owner ON uploaded_images(owner);
