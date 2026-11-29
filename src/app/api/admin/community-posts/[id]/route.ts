@@ -1,3 +1,4 @@
+import { communityEnglishEnabled, parseCommunityEnglish } from "@/lib/community-english";
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "@/lib/db/client";
 import { requireAdminRequest } from "@/lib/admin-auth";
@@ -41,6 +42,12 @@ export async function PUT(req: NextRequest, { params }: RouteParams) {
     }
 
     const body = await req.json().catch(() => null);
+    const { translation, error: englishError } = parseCommunityEnglish(body);
+    if (englishError) return NextResponse.json({ error: englishError }, { status: 400 });
+    if (translation && !communityEnglishEnabled()) {
+      return NextResponse.json({ error: "English publishing is disabled" }, { status: 403 });
+    }
+
     const bodyKo = typeof body?.body === "string" ? body.body.trim() : "";
     if (!bodyKo) return NextResponse.json({ error: "body is required" }, { status: 400 });
     if (bodyKo.length > MAX_BODY_LENGTH) {
@@ -69,15 +76,26 @@ export async function PUT(req: NextRequest, { params }: RouteParams) {
     const linkUrl = typeof body?.linkUrl === "string" ? body.linkUrl.trim() : "";
     const linkDomain = typeof body?.linkDomain === "string" ? body.linkDomain.trim() : "";
 
+    const englishVersion = translation ? body?.version : null;
+    if (translation && (!Number.isSafeInteger(englishVersion) || englishVersion < 1)) {
+      return NextResponse.json({ error: "An editing version is required" }, { status: 400 });
+    }
     const rows = await sql`
       UPDATE expert_picks
       SET title_ko = ${titleKo}, body_ko = ${bodyKo}, body_ko_raw = ${bodyKo},
+          title_en = CASE WHEN ${!!translation} THEN ${translation?.title ?? ""} ELSE title_en END,
+          body_en = CASE WHEN ${!!translation} THEN ${translation?.body ?? ""} ELSE body_en END,
           image_url = ${imageUrl}, link_url = ${linkUrl}, link_domain = ${linkDomain},
           updated_at = NOW(), version = version + 1
       WHERE id = ${postId} AND status = 'visible'
+        AND (${!translation} OR (author_device_id IS NULL AND version = ${englishVersion}::int))
       RETURNING id
     `;
     if (rows.length === 0) {
+      if (translation) return NextResponse.json(
+        { error: "The post changed or is unavailable for English editing. Reload and try again." },
+        { status: 409 },
+      );
       return NextResponse.json(
         { error: "Post not found or already removed" },
         { status: 404 },

@@ -62,7 +62,9 @@ function isRateLimited(ip: string, pathname: string): boolean {
   // 키를 경로의 앞 4세그먼트까지만 사용해 키워드별 세분화 방지.
   // 공개 영수증은 코드별로 나누지 않고 IP당 하나로 묶고, flying 하위 경로는
   // 조회(GET)와 공유 집계가 한 버킷을 나눠 쓰지 않게 5세그먼트까지 본다.
-  const routeKey = pathname.startsWith("/r/")
+  const routeKey = pathname === "/api/v1/search/catalog"
+    ? pathname
+    : pathname.startsWith("/r/")
     ? "/r"
     : pathname.startsWith("/api/v1/flying/")
       ? pathname.split("/").slice(0, 5).join("/")

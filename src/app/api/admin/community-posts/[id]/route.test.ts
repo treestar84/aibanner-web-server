@@ -12,7 +12,9 @@ test("both handlers require admin auth", () => {
 test("PUT can edit any visible post, including real user posts (admin has full editorial control)", () => {
   const putFn = routeSource.match(/export async function PUT[\s\S]*?\n}\n/)![0];
   assert.match(putFn, /WHERE id = \$\{postId\} AND status = 'visible'/);
-  assert.doesNotMatch(putFn, /author_device_id IS NULL/);
+  assert.match(putFn, /AND \(\$\{!translation\} OR \(author_device_id IS NULL AND version =/);
+  assert.match(putFn, /title_en = CASE WHEN.*ELSE title_en END/);
+  assert.match(putFn, /body_en = CASE WHEN.*ELSE body_en END/);
 });
 
 test("DELETE can remove any visible post, and soft-deletes rather than hard-deleting", () => {

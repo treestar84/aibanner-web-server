@@ -1,3 +1,4 @@
+import { withCommunityEnglish } from "./community-english";
 import { authorKeyFor } from "./author-key";
 
 export type CommunityPostRow = Record<string, unknown> & {
@@ -9,7 +10,7 @@ export function mapCommunityPost(
 ): Record<string, unknown> & { author_key: string | null } {
   const { author_device_id, ...post } = row;
   return {
-    ...post,
+    ...withCommunityEnglish(post),
     author_key: authorKeyFor(author_device_id),
   };
 }

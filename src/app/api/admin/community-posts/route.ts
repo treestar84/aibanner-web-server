@@ -1,3 +1,4 @@
+import { communityEnglishEnabled, parseCommunityEnglish } from "@/lib/community-english";
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "@/lib/db/client";
 import { requireAdminRequest } from "@/lib/admin-auth";
@@ -26,7 +27,7 @@ export async function GET(req: NextRequest) {
 
     const rows = q
       ? await sql`
-          SELECT id, title_ko, body_ko, image_url, link_url, link_domain,
+          SELECT id, title_ko, body_ko, title_en, body_en, image_url, link_url, link_domain,
                  author_type, author_device_id, author_label, created_at, updated_at, version
           FROM expert_picks
           WHERE status = 'visible' AND (body_ko ILIKE ${"%" + q + "%"} OR title_ko ILIKE ${"%" + q + "%"})
@@ -34,7 +35,7 @@ export async function GET(req: NextRequest) {
           LIMIT ${LIST_LIMIT}
         `
       : await sql`
-          SELECT id, title_ko, body_ko, image_url, link_url, link_domain,
+          SELECT id, title_ko, body_ko, title_en, body_en, image_url, link_url, link_domain,
                  author_type, author_device_id, author_label, created_at, updated_at, version
           FROM expert_picks
           WHERE status = 'visible'
@@ -42,7 +43,10 @@ export async function GET(req: NextRequest) {
           LIMIT ${LIST_LIMIT}
         `;
 
-    return NextResponse.json({ items: rows, count: rows.length });
+    const englishEnabled = communityEnglishEnabled();
+    const items = rows.map(({ title_en, body_en, ...row }) =>
+      englishEnabled && row.author_device_id == null ? { ...row, title_en, body_en } : row);
+    return NextResponse.json({ items, count: items.length, englishEnabled });
   } catch (err) {
     console.error("[/api/admin/community-posts][GET]", err);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
@@ -71,6 +75,12 @@ export async function POST(req: NextRequest) {
     if (authError) return authError;
 
     const body = await req.json().catch(() => null);
+    const { translation, error: englishError } = parseCommunityEnglish(body);
+    if (englishError) return NextResponse.json({ error: englishError }, { status: 400 });
+    if (translation && !communityEnglishEnabled()) {
+      return NextResponse.json({ error: "English publishing is disabled" }, { status: 403 });
+    }
+
     const bodyKo = typeof body?.body === "string" ? body.body.trim() : "";
     if (!bodyKo) return NextResponse.json({ error: "body is required" }, { status: 400 });
     if (bodyKo.length > MAX_BODY_LENGTH) {
@@ -111,11 +121,11 @@ export async function POST(req: NextRequest) {
 
     const rows = await sql`
       INSERT INTO expert_picks (
-        title_ko, body_ko, body_ko_raw, author_type, author_device_id,
+        title_ko, body_ko, body_ko_raw, author_type, author_device_id, title_en, body_en,
         author_label, image_url, sort_order, enabled
       )
       VALUES (
-        ${titleKo}, ${bodyKo}, ${bodyKo}, 'user', NULL,
+        ${titleKo}, ${bodyKo}, ${bodyKo}, 'user', NULL, ${translation?.title ?? ""}, ${translation?.body ?? ""},
         ${authorLabel}, ${imageUrl}, 0, true
       )
       RETURNING id
