@@ -1,3 +1,5 @@
+import { readLimitedBody } from "../safe-fetch";
+
 // 네이버 데이터랩 검색어트렌드 API 클라이언트.
 //
 // 옆 모듈 naver_search.ts와 이름은 비슷하지만 완전히 다른 물건이다:
@@ -17,6 +19,7 @@ export const DATALAB_KEYWORDS_PER_REQUEST = 5;
 
 const DATALAB_TIMEOUT_MS = 6_000;
 const DATALAB_MAX_CANDIDATES = 20;
+const DATALAB_SIGNAL_MAX_AGE_DAYS = 2;
 const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
 
 export interface KeywordSearchInterestRow {
@@ -29,6 +32,7 @@ export interface KeywordSearchInterestRow {
 
 export interface DatalabConfig {
   enabled: boolean;
+  applyRanking: boolean;
   clientId: string;
   clientSecret: string;
   historyDays: number;
@@ -44,18 +48,20 @@ export type DatalabFetch = (
 export interface DatalabDeps {
   config: DatalabConfig;
   now: () => Date;
+  deadline: () => AbortSignal;
   fetchImpl: DatalabFetch;
   loadCachedRatios: (
     keywords: string[],
     fetchedSince: Date,
-    signal: AbortSignal
+    signal: AbortSignal,
+    oldestInterestDate: string
   ) => Promise<Map<string, number>>;
   saveRatios: (rows: KeywordSearchInterestRow[], signal: AbortSignal) => Promise<void>;
 }
 
 interface DatalabPoint {
   period?: string;
-  ratio?: number;
+  ratio?: number | string;
 }
 
 interface DatalabResponse {
@@ -95,6 +101,7 @@ export function resolveDatalabConfig(
 ): DatalabConfig {
   return {
     enabled: parseBooleanEnv(env.NAVER_DATALAB_ENABLED, false),
+    applyRanking: env.NAVER_DATALAB_APPLY_RANKING === "1",
     // 데이터랩은 검색 API와 같은 네이버 개발자 앱 credentials를 그대로 쓴다.
     clientId: env.NAVER_CLIENT_ID ?? "",
     clientSecret: env.NAVER_CLIENT_SECRET ?? "",
@@ -135,13 +142,14 @@ function chunk<T>(items: T[], size: number): T[][] {
 async function defaultLoadCachedRatios(
   keywords: string[],
   fetchedSince: Date,
-  signal: AbortSignal
+  signal: AbortSignal,
+  oldestInterestDate: string
 ): Promise<Map<string, number>> {
   // DB 모듈은 import 시점에 DATABASE_URL을 요구하므로 동적 import로 미룬다.
   const { getKeywordSearchInterestFetchedSince } = await import(
     "@/lib/db/keyword-search-interest"
   );
-  return getKeywordSearchInterestFetchedSince(keywords, fetchedSince, signal);
+  return getKeywordSearchInterestFetchedSince(keywords, fetchedSince, signal, oldestInterestDate);
 }
 
 async function defaultSaveRatios(
@@ -152,12 +160,35 @@ async function defaultSaveRatios(
   await upsertKeywordSearchInterest(rows, signal);
 }
 
-const defaultFetchImpl: DatalabFetch = (url, init) => fetch(url, init);
+const defaultFetchImpl: DatalabFetch = async (url, init) => {
+  const response = await fetch(url, init);
+  if (!response.ok) await response.body?.cancel();
+  return {
+    ok: response.ok,
+    json: async () => JSON.parse((await readLimitedBody(response, 256 * 1024)).toString("utf8")),
+  };
+};
+
+// Keep the snapshot deadline even if a transport ignores cancellation.
+async function beforeDeadline<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  let abort: () => void = () => {};
+  try {
+    const aborted = new Promise<never>((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+    });
+    return await Promise.race([operation(), aborted]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
 
 function resolveDeps(overrides: Partial<DatalabDeps>): DatalabDeps {
   return {
     config: overrides.config ?? resolveDatalabConfig(),
     now: overrides.now ?? (() => new Date()),
+    deadline: overrides.deadline ?? (() => AbortSignal.timeout(DATALAB_TIMEOUT_MS)),
     fetchImpl: overrides.fetchImpl ?? defaultFetchImpl,
     loadCachedRatios: overrides.loadCachedRatios ?? defaultLoadCachedRatios,
     saveRatios: overrides.saveRatios ?? defaultSaveRatios,
@@ -171,14 +202,17 @@ function validatedPoints(
 ): Map<string, number> {
   const valid = new Map<string, number>();
   for (const { period, ratio } of points) {
+    const value = typeof ratio === "string" && /^\d+(?:\.\d+)?$/.test(ratio) ? Number(ratio) : ratio;
     if (typeof period !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(period) ||
-        period < startDate || period > endDate ||
-        typeof ratio !== "number" || !Number.isFinite(ratio) || ratio < 0 || ratio > 100) {
-      continue;
+        typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 100) {
+      throw new Error("Invalid DataLab point");
     }
     const date = new Date(`${period}T00:00:00.000Z`);
-    if (!Number.isFinite(date.getTime()) || !date.toISOString().startsWith(period)) continue;
-    valid.set(period, ratio);
+    if (!Number.isFinite(date.getTime()) || !date.toISOString().startsWith(period) ||
+        period < startDate || period > endDate) {
+      throw new Error("Invalid DataLab point date");
+    }
+    valid.set(period, Number(value.toFixed(3)));
   }
   return valid;
 }
@@ -205,13 +239,16 @@ export async function getSearchInterest(
     .slice(0, Math.min(config.candidateLimit, DATALAB_MAX_CANDIDATES));
   if (keywords.length === 0) return result;
 
-  const signal = AbortSignal.timeout(DATALAB_TIMEOUT_MS);
+  const signal = deps.deadline();
   const now = deps.now();
   const todayStartKst = startOfKstDay(now);
+  const oldestInterestDate = formatKstDate(
+    new Date(todayStartKst.getTime() - DATALAB_SIGNAL_MAX_AGE_DAYS * 86_400_000)
+  );
 
   let cached: Map<string, number>;
   try {
-    cached = await deps.loadCachedRatios(keywords, todayStartKst, signal);
+    cached = await beforeDeadline(() => deps.loadCachedRatios(keywords, todayStartKst, signal, oldestInterestDate), signal);
   } catch {
     console.warn("[naver_datalab] cache unavailable; skipping lookup");
     return result;
@@ -233,12 +270,11 @@ export async function getSearchInterest(
     new Date(todayStartKst.getTime() - config.historyDays * 86_400_000)
   );
 
-  // 청크를 순차로 돌린다: 쿼터(1,000/일)가 병목은 아니지만 크론 4회/일이
-  // 동시에 몰릴 이유도 없고, 한 청크 실패가 다른 청크를 막지 않게 하면 충분.
+  // Batch failure suppresses the whole run's ranking signal and stops further requests.
+  const rows: KeywordSearchInterestRow[] = [];
   for (const group of chunk(missing, DATALAB_KEYWORDS_PER_REQUEST)) {
-    if (signal.aborted) break;
     try {
-      const res = await deps.fetchImpl(DATALAB_ENDPOINT, {
+      const res = await beforeDeadline(() => deps.fetchImpl(DATALAB_ENDPOINT, {
         method: "POST",
         redirect: "error",
         signal,
@@ -256,22 +292,24 @@ export async function getSearchInterest(
             keywords: [keyword],
           })),
         }),
-      });
-      if (!res.ok) continue;
+      }), signal);
+      if (!res.ok) throw new Error("DataLab returned an unsuccessful response");
 
-      const data = (await res.json()) as DatalabResponse;
-      const rows: KeywordSearchInterestRow[] = [];
+      const data = (await beforeDeadline(() => res.json(), signal)) as DatalabResponse;
+      if (!Array.isArray(data?.results)) throw new Error("Invalid DataLab response");
 
       const unprocessed = new Set(group);
       for (const entry of data.results ?? []) {
         const keywordText = entry.title;
-        if (!keywordText || !unprocessed.delete(keywordText)) continue;
-        const points = validatedPoints(entry.data ?? [], startDate, endDate);
+        if (!keywordText || !unprocessed.delete(keywordText) || !Array.isArray(entry.data)) {
+          throw new Error("Invalid DataLab series");
+        }
+        const points = validatedPoints(entry.data, startDate, endDate);
         let latestDate = "";
         let latestRatio = 0;
         for (const [interestDate, ratio] of points) {
           rows.push({ keywordText, interestDate, ratio });
-          if (ratio > 0 && interestDate > latestDate) {
+          if (ratio > 0 && interestDate >= oldestInterestDate && interestDate > latestDate) {
             latestDate = interestDate;
             latestRatio = ratio;
           }
@@ -279,17 +317,20 @@ export async function getSearchInterest(
         if (latestDate) result.set(keywordText, parseFloat((latestRatio / 100).toFixed(4)));
       }
 
-      if (rows.length > 0) {
-        try {
-          await deps.saveRatios(rows, signal);
-        } catch {
-          console.warn("[naver_datalab] interest upsert failed");
-        }
-      }
+      if (unprocessed.size) throw new Error("Missing DataLab series");
     } catch {
-      console.warn("[naver_datalab] datalab request failed");
+      console.warn("[naver_datalab] incomplete lookup; ranking signal discarded");
+      return new Map();
     }
   }
 
+  if (rows.length > 0) {
+    try {
+      await beforeDeadline(() => deps.saveRatios(rows, signal), signal);
+    } catch {
+      console.warn("[naver_datalab] cache write failed; ranking signal discarded");
+      return new Map();
+    }
+  }
   return result;
 }

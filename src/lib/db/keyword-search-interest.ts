@@ -15,15 +15,17 @@ export async function getKeywordSearchInterestFetchedSince(
   keywords: string[],
   fetchedSince: Date,
   signal: AbortSignal,
+  oldestInterestDate: string,
 ): Promise<Map<string, number>> {
   if (keywords.length === 0) return new Map();
 
   const [rows] = (await sql.transaction([sql`
-    SELECT DISTINCT ON (keyword_text) keyword_text, ratio
+    SELECT DISTINCT ON (keyword_text) keyword_text,
+      CASE WHEN interest_date >= ${oldestInterestDate}::date THEN ratio ELSE 0 END AS ratio
     FROM keyword_search_interest
     WHERE keyword_text = ANY(${keywords})
       AND fetched_at >= ${fetchedSince.toISOString()}
-    ORDER BY keyword_text, (ratio > 0) DESC, interest_date DESC
+    ORDER BY keyword_text, (ratio > 0 AND interest_date >= ${oldestInterestDate}::date) DESC, interest_date DESC
   `], { readOnly: true, fetchOptions: { signal } })) as { keyword_text: string; ratio: string | number }[][];
 
   const map = new Map<string, number>();

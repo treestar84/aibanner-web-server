@@ -79,3 +79,8 @@ test("the run logs how many candidates were looked up and actually boosted", () 
     "수집한 delta 맵은 실제로 읽혀야 한다 — 쓰기만 하고 버리면 관측값이 아니다",
   );
 });
+
+
+test("shadow mode and empty signals preserve the exact previous ranking", () => {
+  assert.match(source, /const rankedWithSearchInterest = datalabConfig\.applyRanking && searchInterestByKeyword\.size > 0[\s\S]+?: rankedWithStability;/);
+});

@@ -31,7 +31,7 @@ function jsonResponse(payload: unknown, ok = true) {
 }
 
 function datalabPayload(
-  groups: { title: string; points: { period: string; ratio: number }[] }[]
+  groups: { title: string; points: { period: string; ratio: number | string }[] }[]
 ) {
   return {
     startDate: "2026-08-10",
@@ -73,6 +73,7 @@ function buildHarness(
   const deps: Partial<DatalabDeps> = {
     config: {
       enabled: true,
+      applyRanking: false,
       clientId: "test-id",
       clientSecret: "test-secret",
       historyDays: 30,
@@ -161,36 +162,41 @@ test("the requested window spans historyDays back from today in KST", async () =
   assert.equal(requests[0].body.startDate, "2026-08-10");
 });
 
-test("a failing chunk is swallowed and the other chunks still return results", async () => {
+test("a failed second chunk discards earlier signals and skips further requests", async () => {
   const keywords = Array.from({ length: 11 }, (_, i) => `keyword-${i}`);
-  let call = 0;
-  const { deps, requests } = buildHarness({}, (req) => {
-    call += 1;
-    if (call === 1) return jsonResponse({ errorMessage: "quota" }, false);
-    if (call === 2) throw new Error("network down");
-    return jsonResponse(
-      datalabPayload(
-        req.body.keywordGroups.map((group) => ({
-          title: group.groupName,
-          points: [{ period: "2026-09-09", ratio: 25 }],
-        }))
-      )
-    );
+  const { deps, requests, saved } = buildHarness({}, (req) => {
+    if (req.body.keywordGroups[0].groupName === "keyword-5") return jsonResponse({}, false);
+    return jsonResponse(datalabPayload(req.body.keywordGroups.map((group) => ({
+      title: group.groupName, points: [{ period: "2026-09-09", ratio: 25 }],
+    }))));
   });
+  assert.equal((await getSearchInterest(keywords, deps)).size, 0);
+  assert.equal(requests.length, 2);
+  assert.equal(saved.length, 0);
+});
 
-  const result = await getSearchInterest(keywords, deps);
+test("an incomplete payload does not produce a partial ranking signal", async () => {
+  const { deps, saved } = buildHarness({}, () => jsonResponse(datalabPayload([
+    { title: "Claude Code", points: [{ period: "2026-09-09", ratio: 25 }] },
+  ])));
+  assert.equal((await getSearchInterest(["Claude Code", "Gemini"], deps)).size, 0);
+  assert.equal(saved.length, 0);
+});
 
-  assert.equal(requests.length, 3, "a failing chunk must not abort the rest");
-  // 1번 청크(HTTP 에러)와 2번 청크(throw)는 결과 없음, 3번 청크만 채워짐
-  assert.equal(result.size, 1);
-  assert.equal(result.get("keyword-10"), 0.25);
-  for (let i = 0; i < 10; i++) {
-    assert.equal(
-      result.has(`keyword-${i}`),
-      false,
-      "실패한 키워드는 감점이 아니라 '신호 없음'으로 맵에서 생략되어야 한다"
-    );
-  }
+test("a stalled response body cannot hold the pipeline past its deadline", async () => {
+  const controller = new AbortController();
+  const { deps, saved } = buildHarness({
+    deadline: () => controller.signal,
+    fetchImpl: async () => ({
+      ok: true,
+      json: () => {
+        queueMicrotask(() => controller.abort());
+        return new Promise(() => {});
+      },
+    }),
+  });
+  assert.equal((await getSearchInterest(["Claude Code"], deps)).size, 0);
+  assert.equal(saved.length, 0);
 });
 
 test("a DB cache read failure skips the provider lookup", async () => {
@@ -206,7 +212,7 @@ test("a DB cache read failure skips the provider lookup", async () => {
   assert.equal(result.size, 0);
 });
 
-test("a DB upsert failure still returns the freshly fetched ratios", async () => {
+test("a DB upsert failure discards the unpersisted signal", async () => {
   const { deps } = buildHarness({
     saveRatios: async () => {
       throw new Error("db write failed");
@@ -215,7 +221,7 @@ test("a DB upsert failure still returns the freshly fetched ratios", async () =>
 
   const result = await getSearchInterest(["Claude Code"], deps);
 
-  assert.equal(result.get("Claude Code"), 0.5);
+  assert.equal(result.size, 0);
 });
 
 test("every returned date point is upserted so history accumulates for free", async () => {
@@ -330,6 +336,7 @@ test("resolveDatalabConfig applies the documented defaults and env overrides", (
     NAVER_CLIENT_SECRET: "secret",
   });
   assert.equal(defaults.enabled, false);
+  assert.equal(defaults.applyRanking, false);
   assert.equal(defaults.historyDays, 30);
   assert.equal(defaults.candidateLimit, 20);
 
@@ -337,10 +344,23 @@ test("resolveDatalabConfig applies the documented defaults and env overrides", (
     NAVER_CLIENT_ID: "id",
     NAVER_CLIENT_SECRET: "secret",
     NAVER_DATALAB_ENABLED: "true",
+    NAVER_DATALAB_APPLY_RANKING: "1",
     NAVER_DATALAB_HISTORY_DAYS: "7",
     NAVER_DATALAB_CANDIDATE_LIMIT: "5",
   });
   assert.equal(overridden.enabled, true);
+  assert.equal(overridden.applyRanking, true);
   assert.equal(overridden.historyDays, 7);
   assert.equal(overridden.candidateLimit, 5);
+});
+
+
+test("old peaks are not ranking inputs and decimal strings match the API response contract", async () => {
+  const { deps, saved } = buildHarness({}, () => jsonResponse(datalabPayload([
+    { title: "stale", points: [{ period: "2026-08-31", ratio: 100 }] },
+    { title: "fresh", points: [{ period: "2026-09-08", ratio: "42.5" }] },
+  ])));
+  const result = await getSearchInterest(["stale", "fresh"], deps);
+  assert.deepEqual([...result], [["fresh", 0.425]]);
+  assert.equal(saved[0].length, 2);
 });

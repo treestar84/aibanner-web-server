@@ -1143,11 +1143,9 @@ async function runSnapshotPipelineInternal(
     }
   }
   const searchInterestDeltaByKeywordId = new Map<string, number>();
-  const rankedWithSearchInterest = applySearchInterestDeltas(
-    rankedWithStability,
-    searchInterestByKeyword,
-    searchInterestDeltaByKeywordId
-  );
+  const rankedWithSearchInterest = datalabConfig.applyRanking && searchInterestByKeyword.size > 0
+    ? applySearchInterestDeltas(rankedWithStability, searchInterestByKeyword, searchInterestDeltaByKeywordId)
+    : rankedWithStability;
   const boostedCount = [...searchInterestDeltaByKeywordId.values()].filter(
     (delta) => delta !== 0
   ).length;
