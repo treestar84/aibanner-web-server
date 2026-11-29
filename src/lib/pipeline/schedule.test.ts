@@ -29,3 +29,10 @@ describe("pipeline schedule", () => {
     ]);
   });
 });
+
+import { latestDueSlot } from './schedule';
+it('watchdog resolves overdue slots across midnight without creating new slots', () => {
+  assert.equal(latestDueSlot(new Date('2026-10-22T00:09:00Z')).toISOString(), '2026-10-21T06:10:00.000Z');
+  assert.equal(latestDueSlot(new Date('2026-10-22T04:43:00Z')).toISOString(), '2026-10-22T04:10:00.000Z');
+  assert.equal(latestDueSlot(new Date('2026-10-22T06:10:00Z')).toISOString(), '2026-10-22T06:10:00.000Z');
+});

@@ -7,7 +7,7 @@ export async function POST(req: NextRequest) {
   try {
     const auth = await requirePostToken(req);
     if (auth instanceof NextResponse) return auth;
-    return await uploadImage(req, "community-posts");
+    return await uploadImage(req, "community-posts", undefined, auth.deviceId);
   } catch {
     return NextResponse.json(
       { error: "Image upload temporarily unavailable" },

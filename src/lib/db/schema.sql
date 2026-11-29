@@ -139,8 +139,6 @@ ALTER TABLE keywords ADD COLUMN IF NOT EXISTS top_source_title_ko TEXT;
 ALTER TABLE keywords ADD COLUMN IF NOT EXISTS top_source_title_en TEXT;
 ALTER TABLE keywords ADD COLUMN IF NOT EXISTS score_velocity FLOAT NOT NULL DEFAULT 0;
 ALTER TABLE keywords ADD COLUMN IF NOT EXISTS score_engagement FLOAT NOT NULL DEFAULT 0;
-ALTER TABLE snapshot_candidates ADD COLUMN IF NOT EXISTS score_engagement REAL DEFAULT 0;
-ALTER TABLE ranking_weights ADD COLUMN IF NOT EXISTS w_engagement REAL NOT NULL DEFAULT 0.22;
 
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS title_ko TEXT;
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS title_en TEXT;
@@ -415,6 +413,7 @@ CREATE TABLE IF NOT EXISTS snapshot_candidates (
   PRIMARY KEY (snapshot_id, keyword_normalized)
 );
 
+ALTER TABLE snapshot_candidates ADD COLUMN IF NOT EXISTS score_engagement REAL DEFAULT 0;
 ALTER TABLE snapshot_candidates ADD COLUMN IF NOT EXISTS policy_delta REAL DEFAULT 0;
 ALTER TABLE snapshot_candidates ADD COLUMN IF NOT EXISTS stability_delta REAL DEFAULT 0;
 ALTER TABLE snapshot_candidates ADD COLUMN IF NOT EXISTS manual_delta REAL DEFAULT 0;
@@ -439,6 +438,7 @@ CREATE TABLE IF NOT EXISTS ranking_weights (
   updated_at  TIMESTAMPTZ DEFAULT NOW()
 );
 
+ALTER TABLE ranking_weights ADD COLUMN IF NOT EXISTS w_engagement REAL NOT NULL DEFAULT 0.22;
 INSERT INTO ranking_weights (id) VALUES (1) ON CONFLICT DO NOTHING;
 
 -- ============================================================
@@ -498,6 +498,13 @@ ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAU
 
 CREATE INDEX IF NOT EXISTS idx_expert_picks_enabled_sort
   ON expert_picks(enabled, sort_order DESC, created_at DESC);
+
+-- Columns used by the indexes below, including on a fresh database.
+ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS author_type TEXT NOT NULL DEFAULT 'editor';
+ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS author_device_id TEXT;
+ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'visible';
+-- Task 3 point-wiring fix: post_survived_24h 포인트 중복 지급 방지 플래그
+ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS point_awarded_survival BOOLEAN NOT NULL DEFAULT FALSE;
 
 -- 2026-09-13 스케일 점검: 게시 빈도 게이트(posts/route.ts)와 /posts/mine이
 -- author_device_id로 매 요청 필터링하는데 인덱스가 없어 사용자 글이 쌓일수록
@@ -628,9 +635,6 @@ CREATE INDEX IF NOT EXISTS idx_content_like_events_created_at
   ON content_like_events(created_at);
 
 -- 커뮤니티 게시판 확장 (2026-08-28)
-ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS author_type TEXT NOT NULL DEFAULT 'editor';
-ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS author_device_id TEXT;
-ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'visible';
 ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS report_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE expert_picks ALTER COLUMN title_ko DROP NOT NULL;
 
@@ -685,9 +689,6 @@ CREATE TABLE IF NOT EXISTS moderation_log (
   created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Task 3 point-wiring fix: post_survived_24h 포인트 중복 지급 방지 플래그
-ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS point_awarded_survival BOOLEAN NOT NULL DEFAULT FALSE;
-
 -- I4 fix: 일일 포인트 상한 check-then-insert 경합의 DB 레벨 백스톱.
 -- points-ledger.ts의 awardPoints는 카운트·합산·삽입을 CTE 하나로 묶어 왕복
 -- 사이의 경합 창을 없앴지만, 단일 문장도 READ COMMITTED이라 정확히 동시에
@@ -703,6 +704,12 @@ ALTER TABLE expert_picks ADD COLUMN IF NOT EXISTS point_awarded_survival BOOLEAN
 CREATE UNIQUE INDEX IF NOT EXISTS uq_point_ledger_once_per_day
   ON point_ledger(device_id, action, day_bucket)
   WHERE action IN ('attendance');
+
+-- 완료되기 전 스냅샷이 공개 latest를 앞지르지 않게 한다. 기존 발행본은 호환 유지.
+ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS publication_status TEXT NOT NULL DEFAULT 'completed';
+CREATE TABLE IF NOT EXISTS content_publish_leases (
+  name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL
+);
 
 -- 2026-10-20 영수증·flying: 앱이 발행한 트렌드 영수증과 공개 링크(/r/{code}) 열람,
 -- 앱 내 공유·복사 행동을 모아 사용자별 flying 수치를 만든다.
@@ -736,3 +743,17 @@ CREATE INDEX IF NOT EXISTS idx_flying_shares_device_day ON flying_shares(device_
 -- 2026-10-20 영수증에 담긴 글의 키(발행 순서). 공개 페이지가 삭제·숨김된
 -- 커뮤니티 글을 가리는 데 쓴다.
 ALTER TABLE receipts ADD COLUMN IF NOT EXISTS content_keys TEXT[] NOT NULL DEFAULT '{}';
+
+-- Shared cost, concurrency and uploaded-image ownership guards.
+CREATE TABLE IF NOT EXISTS resource_budget (
+  bucket TEXT NOT NULL, day DATE NOT NULL, used BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (bucket, day)
+);
+CREATE TABLE IF NOT EXISTS resource_lease (
+  key TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE IF NOT EXISTS uploaded_images (
+  url TEXT PRIMARY KEY, owner TEXT NOT NULL, bytes INTEGER NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS uploaded_images_owner ON uploaded_images(owner);

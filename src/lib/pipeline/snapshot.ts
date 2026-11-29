@@ -1,3 +1,4 @@
+import { snapshotPublicationEnabled } from "@/lib/deferred-rollout";
 import { collectRssItems } from "./rss";
 import { collectHnItems } from "./hn_source";
 import { collectGdeltItems } from "./gdelt_source";
@@ -56,6 +57,7 @@ import { buildRankingQualityCandidate } from "./snapshot_quality_adapter";
 import { normalizeManualKeywordLookupKey } from "@/lib/manual-keywords";
 import {
   insertSnapshot,
+  completeSnapshot,
   deleteSnapshotIfEmpty,
   insertKeyword,
   insertSource,
@@ -1344,6 +1346,13 @@ async function runSnapshotPipelineInternal(
     throw new Error(
       `[snapshot] No keywords were persisted for snapshot ${snapshotId} (deletedEmptySnapshot=${deleted}).`
     );
+  }
+
+  if (snapshotPublicationEnabled()) {
+    if (keywordCount + lightweightCount !== finalRanked.length) {
+      throw new Error("Snapshot persistence was incomplete");
+    }
+    await completeSnapshot(snapshotId, finalRanked.length);
   }
 
   const elapsedMs = Date.now() - startedAt;
