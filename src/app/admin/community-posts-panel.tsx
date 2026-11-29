@@ -6,6 +6,8 @@ interface CommunityPostItem {
   id: number;
   title_ko: string | null;
   body_ko: string;
+  title_en?: string;
+  body_en?: string;
   image_url: string | null;
   link_url: string | null;
   link_domain: string | null;
@@ -50,6 +52,8 @@ interface PostFormState {
   linkUrl: string;
   linkDomain: string;
   authorLabel: string;
+  titleEn: string;
+  bodyEn: string;
 }
 
 const EMPTY_FORM: PostFormState = {
@@ -59,6 +63,8 @@ const EMPTY_FORM: PostFormState = {
   linkUrl: "",
   linkDomain: "",
   authorLabel: "",
+  titleEn: "",
+  bodyEn: "",
 };
 
 function PostImageField({
@@ -132,12 +138,14 @@ function PostForm({
   busy,
   onSubmit,
   onCancel,
+  english = false,
 }: {
   initial: PostFormState;
   submitLabel: string;
   busy: boolean;
   onSubmit: (form: PostFormState) => void;
   onCancel?: () => void;
+  english?: boolean;
 }) {
   const [form, setForm] = useState<PostFormState>(initial);
 
@@ -174,6 +182,36 @@ function PostForm({
         />
         <p className="text-xs text-zinc-500 mt-1">{form.body.length} / 1000자</p>
       </div>
+
+      {english && (
+        <fieldset className="min-w-0 rounded-lg border border-zinc-700 p-3 space-y-3">
+          <legend className="px-1 text-sm font-semibold text-zinc-200">English 게시본</legend>
+          <p className="text-xs text-zinc-400">
+            직접 작성한 영문을 입력하세요. 본문을 비워 저장하면 한국어만 표시됩니다.
+          </p>
+          <label className="block text-xs text-zinc-300">
+            영어 제목 (선택)
+            <input
+              lang="en"
+              className="mt-1 w-full rounded-lg bg-zinc-950 border border-zinc-700 px-3 py-2 text-sm"
+              value={form.titleEn}
+              maxLength={100}
+              onChange={(e) => setForm((previous) => ({ ...previous, titleEn: e.target.value }))}
+            />
+          </label>
+          <label className="block text-xs text-zinc-300">
+            영어 본문
+            <textarea
+              lang="en"
+              className="mt-1 w-full rounded-lg bg-zinc-950 border border-zinc-700 px-3 py-2 text-sm min-h-[120px]"
+              value={form.bodyEn}
+              maxLength={1000}
+              required={form.titleEn.trim().length > 0}
+              onChange={(e) => setForm((previous) => ({ ...previous, bodyEn: e.target.value }))}
+            />
+          </label>
+        </fieldset>
+      )}
 
       <PostImageField
         imageUrl={form.imageUrl}
@@ -228,6 +266,7 @@ function PostForm({
 
 function FullCrudSection() {
   const [items, setItems] = useState<CommunityPostItem[]>([]);
+  const [englishEnabled, setEnglishEnabled] = useState(false);
   const [q, setQ] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -247,6 +286,7 @@ function FullCrudSection() {
       if (!res.ok) throw new Error(await readErrorMessage(res));
       const data = await res.json();
       setItems(data.items ?? []);
+      setEnglishEnabled(data.englishEnabled === true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "목록을 불러오지 못했습니다");
     } finally {
@@ -277,6 +317,7 @@ function FullCrudSection() {
           body: form.body.trim(),
           imageUrl: form.imageUrl,
           authorLabel: form.authorLabel.trim(),
+          ...(englishEnabled && { titleEn: form.titleEn, bodyEn: form.bodyEn }),
         }),
       });
       if (!res.ok) throw new Error(await readErrorMessage(res));
@@ -290,12 +331,12 @@ function FullCrudSection() {
     }
   };
 
-  const handleUpdate = async (id: number, form: PostFormState) => {
+  const handleUpdate = async (item: CommunityPostItem, form: PostFormState) => {
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      const res = await fetch(`/api/admin/community-posts/${id}`, {
+      const res = await fetch(`/api/admin/community-posts/${item.id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -304,6 +345,9 @@ function FullCrudSection() {
           imageUrl: form.imageUrl,
           linkUrl: form.linkUrl.trim(),
           linkDomain: form.linkDomain.trim(),
+          ...(englishEnabled && item.author_device_id == null && {
+            titleEn: form.titleEn, bodyEn: form.bodyEn, version: item.version,
+          }),
         }),
       });
       if (!res.ok) throw new Error(await readErrorMessage(res));
@@ -384,6 +428,7 @@ function FullCrudSection() {
         <div className="mb-6">
           <PostForm
             initial={EMPTY_FORM}
+            english={englishEnabled}
             submitLabel="등록"
             busy={busy}
             onSubmit={handleCreate}
@@ -409,14 +454,17 @@ function FullCrudSection() {
                   initial={{
                     title: item.title_ko ?? "",
                     body: item.body_ko,
+                    titleEn: item.title_en ?? "",
+                    bodyEn: item.body_en ?? "",
                     imageUrl: item.image_url ?? "",
                     linkUrl: item.link_url ?? "",
                     linkDomain: item.link_domain ?? "",
                     authorLabel: item.author_label ?? "",
                   }}
+                  english={englishEnabled && item.author_device_id == null}
                   submitLabel="저장"
                   busy={busy}
-                  onSubmit={(form) => handleUpdate(item.id, form)}
+                  onSubmit={(form) => handleUpdate(item, form)}
                   onCancel={() => setEditingId(null)}
                 />
               </li>

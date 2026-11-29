@@ -1,3 +1,4 @@
+import { withCommunityEnglish } from "@/lib/community-english";
 import { sql } from "@/lib/db/client";
 import { authorKeyFor } from "@/lib/author-key";
 import { makeSection } from "./contract";
@@ -6,7 +7,9 @@ import { makeSection } from "./contract";
 export async function readCommunitySection() {
   const result = await sql`
     WITH ranked AS (
-      SELECT ep.id, ep.title_ko, ep.body_ko AS body, ep.image_url, ep.link_url, ep.link_domain,
+      SELECT ep.id, ep.title_ko, ep.body_ko AS body, ep.image_url,
+               CASE WHEN ep.author_device_id IS NULL THEN ep.title_en END AS title_en,
+               CASE WHEN ep.author_device_id IS NULL THEN ep.body_en END AS body_en, ep.link_url, ep.link_domain,
         ep.author_type, COALESCE(dp.nickname,ep.author_label) AS author_nickname,
         ep.author_device_id, (ep.author_device_id IS NULL) AS is_admin_authored,
         ep.created_at, ep.updated_at, COALESCE(cl.like_count,0)::int AS like_count,
@@ -59,7 +62,7 @@ export async function readCommunitySection() {
       ...publicRow
     } = row;
     objects[String(row.id)] = {
-      ...publicRow,
+      ...withCommunityEnglish(publicRow),
       author_key: authorKeyFor(author_device_id as string | null),
     };
   }
@@ -73,7 +76,9 @@ export async function readCommunitySection() {
 export async function readOlderCommunity(cursor: number | null) {
   if (cursor === null) return { items: [] };
   const rows =
-    await sql`SELECT ep.id,ep.title_ko,ep.body_ko AS body,ep.image_url,ep.link_url,ep.link_domain,
+    await sql`SELECT ep.id,ep.title_ko,ep.body_ko AS body,ep.image_url,
+    CASE WHEN ep.author_device_id IS NULL THEN ep.title_en END AS title_en,
+    CASE WHEN ep.author_device_id IS NULL THEN ep.body_en END AS body_en,ep.link_url,ep.link_domain,
     ep.author_type,COALESCE(dp.nickname,ep.author_label) AS author_nickname,ep.author_device_id,
     (ep.author_device_id IS NULL) AS is_admin_authored,ep.created_at
     FROM expert_picks ep LEFT JOIN device_principals dp ON dp.device_id=ep.author_device_id
@@ -81,7 +86,7 @@ export async function readOlderCommunity(cursor: number | null) {
     ORDER BY ep.id DESC LIMIT 60`;
   return {
     items: rows.map(({ author_device_id, ...rest }) => ({
-      ...rest,
+      ...withCommunityEnglish(rest),
       author_key: authorKeyFor(author_device_id as string | null),
     })),
   };
