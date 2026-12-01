@@ -4,11 +4,14 @@ import test from "node:test";
 
 const routeSource = readFileSync(new URL("./route.ts", import.meta.url), "utf8");
 
+const reader = readFileSync(new URL("../../../../../lib/db/public-community-post.ts", import.meta.url), "utf8");
+
 test("public detail only returns visible user/editor posts using the feed-safe mapping", () => {
   assert.match(routeSource, /export async function GET/);
-  assert.match(routeSource, /ep\.author_type IN \('user', 'editor'\)/);
-  assert.match(routeSource, /ep\.status = 'visible'/);
-  assert.match(routeSource, /\{ item: mapCommunityPost\(rows\[0\]\) \}/);
+  assert.match(reader, /ep\.author_type IN \('user', 'editor'\)/);
+  assert.match(reader, /ep\.status = 'visible'/);
+  assert.match(reader, /item: mapCommunityPost\(row\)/);
+  assert.match(routeSource, /item: post.item/);
   assert.doesNotMatch(routeSource.match(/export async function GET[\s\S]*?\n}\n/)![0], /is_mine/);
 });
 
