@@ -39,3 +39,45 @@ test("storage failure returns a stable error without internal credentials", asyn
   });
   assert.equal(response.status, 503); assert.doesNotMatch(await response.text(), /sensitive/);
 });
+
+test("community upload reserves actual WebP bytes before accessing storage", async () => {
+  const original = await sharp({
+    create: { width: 20, height: 10, channels: 3, background: "red" },
+  }).jpeg().toBuffer();
+  let reservedBytes = 0;
+  const response = await uploadImage(request(original), "community-posts", {
+    configured: () => true,
+    save: async (_path, image) => {
+      assert.ok(reservedBytes > 0);
+      assert.equal(reservedBytes, image.length);
+      return { url: "https://example.public.blob.vercel-storage.com/new.webp" };
+    },
+  }, "test-device", async (bytes) => {
+    reservedBytes = bytes;
+    return true;
+  });
+  assert.equal(response.status, 200);
+});
+
+test("community quota rejection or database failure never reaches Blob", async () => {
+  const image = await sharp({
+    create: { width: 1, height: 1, channels: 3, background: "red" },
+  }).jpeg().toBuffer();
+  const storage = {
+    configured: () => true,
+    save: async () => assert.fail("image save must follow a successful quota reservation"),
+  };
+  const full = await uploadImage(request(image), "community-posts", storage, "test-device", async () => false);
+  assert.equal(full.status, 429);
+  assert.equal((await full.json()).code, "UPLOAD_LIMIT");
+  assert.equal(full.headers.get("cache-control"), "no-store");
+  assert.ok(Number(full.headers.get("retry-after")) > 0);
+  const unavailable = await uploadImage(request(image), "community-posts", storage, "test-device", async () => {
+    throw Error("private database error");
+  });
+  assert.equal(unavailable.status, 503);
+  assert.doesNotMatch(await unavailable.text(), /private database error/);
+  const invalid = await uploadImage(request(Buffer.from("<html>bad</html>")), "community-posts", storage,
+    "test-device", async () => assert.fail("invalid images must not consume the storage quota"));
+  assert.equal(invalid.status, 400);
+});

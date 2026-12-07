@@ -20,6 +20,7 @@ export async function uploadImage(
   prefix: "community-posts" | "expert-picks",
   storage: UploadStorage = blobStorage,
   owner = `admin:${prefix}`,
+  reserveStorage?: (bytes: number) => Promise<boolean>,
 ): Promise<NextResponse> {
   if (!storage.configured()) return NextResponse.json(
     { error: "Image storage is not configured on server" }, { status: 503 },
@@ -63,6 +64,15 @@ export async function uploadImage(
     return NextResponse.json({ error: "Choose a valid JPEG, PNG, WebP or GIF under 4MB", code: "INVALID_IMAGE" }, { status: 400 });
   }
   try {
+    if (reserveStorage && !(await reserveStorage(image.length))) {
+      const now = new Date();
+      const resetAt = now.setUTCHours(24, 0, 0, 0);
+      const secondsUntilReset = Math.max(1, Math.ceil((resetAt - Date.now()) / 1000));
+      return NextResponse.json(
+        { error: "Image upload limit reached", code: "UPLOAD_LIMIT" },
+        { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": String(secondsUntilReset) } },
+      );
+    }
     const blob = await storage.save(`${prefix}/${randomUUID()}.webp`, image);
     if (guarded) {
       try {
