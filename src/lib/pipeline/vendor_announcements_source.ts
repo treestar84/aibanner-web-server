@@ -1,4 +1,5 @@
 import type { RssItem } from "./rss";
+import { collectParts, type SourceReport } from "./source_report";
 
 // 벤더 공식 포럼(Discourse) 공지 카테고리 — 도구 기능 발표 전용 채널.
 // "Bugbot is now 3x faster", "Cursor Python SDK" 같은 기능 발표는
@@ -78,33 +79,23 @@ async function fetchVendorForum(
   config: VendorForumConfig,
   cutoff: Date
 ): Promise<RssItem[]> {
-  try {
-    const res = await fetch(`${config.baseUrl}${config.categoryPath}`, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = (await res.json()) as {
-      topic_list?: { topics?: DiscourseTopic[] };
-    };
-    return mapDiscourseTopics(data.topic_list?.topics ?? [], config, cutoff);
-  } catch (err) {
-    console.warn(
-      `[vendor_announcements] ${config.vendor} failed:`,
-      (err as Error).message
-    );
-    return [];
-  }
+  const res = await fetch(`${config.baseUrl}${config.categoryPath}`, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = (await res.json()) as {
+    topic_list?: { topics?: DiscourseTopic[] };
+  };
+  return mapDiscourseTopics(data.topic_list?.topics ?? [], config, cutoff);
 }
 
-export async function collectVendorAnnouncementItems(
-  windowHours = 72
-): Promise<RssItem[]> {
+export async function collectVendorAnnouncementItems(windowHours = 72): Promise<SourceReport> {
   const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000);
-  const results = await Promise.all(
-    VENDOR_FORUMS.map((config) => fetchVendorForum(config, cutoff))
+  return collectParts(
+    VENDOR_FORUMS.map((config) => ({
+      name: config.vendor,
+      collect: () => fetchVendorForum(config, cutoff),
+    }))
   );
-  const items = results.flat();
-  console.log(`[vendor_announcements] ${items.length} announcement(s)`);
-  return items;
 }

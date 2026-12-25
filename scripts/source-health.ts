@@ -2,7 +2,7 @@ import Parser from "rss-parser";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { RSS_FEEDS, type RssFeedConfig } from "../src/lib/pipeline/rss";
+import { RSS_FEEDS, parseRssPublishedAt, type RssFeedConfig } from "../src/lib/pipeline/rss";
 
 const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_TIMEOUT_MS = 8_000;
@@ -235,8 +235,8 @@ async function inspectFeed(
       missingDateItems += 1;
       continue;
     }
-    const date = new Date(rawDate);
-    if (Number.isNaN(date.getTime())) {
+    const date = parseRssPublishedAt(rawDate, feed);
+    if (!date) {
       invalidDateItems += 1;
       continue;
     }

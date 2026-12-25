@@ -1,6 +1,6 @@
 import type { PipelineMode } from "@/lib/pipeline/mode";
 
-export function buildFreshness(updatedAtUtc: string, nextUpdateAtUtc?: string, now = new Date()) {
+export function buildFreshness(updatedAtUtc: string, nextUpdateAtUtc: string | undefined, now = new Date()) {
   const generatedAt = now.toISOString();
   const updatedMs = new Date(updatedAtUtc).getTime();
   const generatedMs = new Date(generatedAt).getTime();

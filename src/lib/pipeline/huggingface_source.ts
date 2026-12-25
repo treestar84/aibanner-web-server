@@ -96,20 +96,15 @@ export function mapHfModels(
 export async function collectHuggingFaceItems(
   windowHours = 72
 ): Promise<RssItem[]> {
-  try {
-    const res = await fetch(HF_TRENDING_URL, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const models = (await res.json()) as HfModel[];
+  const res = await fetch(HF_TRENDING_URL, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const models = (await res.json()) as HfModel[];
 
-    const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000);
-    const items = mapHfModels(Array.isArray(models) ? models : [], cutoff);
-    console.log(`[huggingface_source] ${items.length} new model(s)`);
-    return items;
-  } catch (err) {
-    console.warn("[huggingface_source] Failed:", (err as Error).message);
-    return [];
-  }
+  const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000);
+  const items = mapHfModels(Array.isArray(models) ? models : [], cutoff);
+  console.log(`[huggingface_source] ${items.length} new model(s)`);
+  return items;
 }

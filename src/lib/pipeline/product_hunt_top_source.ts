@@ -1,4 +1,5 @@
 import type { RssItem, RssRankingSignal } from "./rss";
+import { SourceDisabledError } from "./source_report";
 
 const PRODUCT_HUNT_API_URL = "https://api.producthunt.com/v2/api/graphql";
 const PRODUCT_HUNT_TOP_FETCH_LIMIT = 20;
@@ -154,10 +155,7 @@ export async function collectProductHuntTopItems(
   windowHours = 72
 ): Promise<RssItem[]> {
   const token = process.env.PRODUCT_HUNT_TOKEN?.trim();
-  if (!token) {
-    console.log("[product_hunt_top] No PRODUCT_HUNT_TOKEN, skipping");
-    return [];
-  }
+  if (!token) throw new SourceDisabledError("PRODUCT_HUNT_TOKEN not set");
 
   const query = `
     query ProductHuntTopToday($first: Int!, $featured: Boolean!, $order: PostsOrder!, $postedAfter: DateTime!) {
@@ -185,75 +183,70 @@ export async function collectProductHuntTopItems(
     }
   `;
 
-  try {
-    const res = await fetch(PRODUCT_HUNT_API_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
+  const res = await fetch(PRODUCT_HUNT_API_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      query,
+      variables: {
+        first: PRODUCT_HUNT_TOP_FETCH_LIMIT,
+        featured: true,
+        order: "RANKING",
+        postedAfter: buildPostedAfterIso(windowHours),
       },
-      body: JSON.stringify({
-        query,
-        variables: {
-          first: PRODUCT_HUNT_TOP_FETCH_LIMIT,
-          featured: true,
-          order: "RANKING",
-          postedAfter: buildPostedAfterIso(windowHours),
-        },
-      }),
-      signal: AbortSignal.timeout(10000),
-    });
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
 
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
-    }
-
-    const payload = (await res.json()) as ProductHuntPostsResponse;
-    if (payload.errors && payload.errors.length > 0) {
-      const message = payload.errors[0]?.message?.trim() || "Unknown GraphQL error";
-      throw new Error(message);
-    }
-
-    const posts = payload.data?.posts?.nodes ?? [];
-    const todayPacificKey = getPacificDateKey(new Date());
-    const topTodayPosts = posts
-      .filter((post) => isCurrentPacificTopLaunch(post, todayPacificKey))
-      .filter(isLikelyAiDeveloperLaunch)
-      .sort((a, b) => (a.dailyRank ?? 999) - (b.dailyRank ?? 999));
-
-    const items = topTodayPosts.map((post) => {
-      const rankingSignal = resolveProductHuntRankingSignal(post.dailyRank);
-      const rankLabel =
-        typeof post.dailyRank === "number" && Number.isFinite(post.dailyRank)
-          ? `Product Hunt #${post.dailyRank}`
-          : "Product Hunt featured";
-      const votesLabel = `${post.votesCount} votes`;
-
-      return {
-        title: post.tagline
-          ? `${post.name} — ${post.tagline}`
-          : post.name,
-        link: sanitizeUrl(post.url),
-        publishedAt: new Date(post.featuredAt ?? post.createdAt),
-        summary: `${rankLabel} · ${votesLabel}`,
-        sourceDomain: "producthunt.com",
-        feedTitle: "Product Hunt Top Today",
-        tier: "P1_CONTEXT" as const,
-        lang: "en",
-        rankingSignals: [rankingSignal],
-        engagement: {
-          score: post.votesCount,
-          comments: 0,
-        },
-      } satisfies RssItem;
-    });
-
-    console.log(
-      `[product_hunt_top] Got ${items.length} AI/dev top items (today=${todayPacificKey})`
-    );
-    return items;
-  } catch (err) {
-    console.warn("[product_hunt_top] Failed:", (err as Error).message);
-    return [];
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
   }
+
+  const payload = (await res.json()) as ProductHuntPostsResponse;
+  if (payload.errors && payload.errors.length > 0) {
+    const message = payload.errors[0]?.message?.trim() || "Unknown GraphQL error";
+    throw new Error(message);
+  }
+
+  const posts = payload.data?.posts?.nodes ?? [];
+  const todayPacificKey = getPacificDateKey(new Date());
+  const topTodayPosts = posts
+    .filter((post) => isCurrentPacificTopLaunch(post, todayPacificKey))
+    .filter(isLikelyAiDeveloperLaunch)
+    .sort((a, b) => (a.dailyRank ?? 999) - (b.dailyRank ?? 999));
+
+  const items = topTodayPosts.map((post) => {
+    const rankingSignal = resolveProductHuntRankingSignal(post.dailyRank);
+    const rankLabel =
+      typeof post.dailyRank === "number" && Number.isFinite(post.dailyRank)
+        ? `Product Hunt #${post.dailyRank}`
+        : "Product Hunt featured";
+    const votesLabel = `${post.votesCount} votes`;
+
+    return {
+      title: post.tagline
+        ? `${post.name} — ${post.tagline}`
+        : post.name,
+      link: sanitizeUrl(post.url),
+      publishedAt: new Date(post.featuredAt ?? post.createdAt),
+      summary: `${rankLabel} · ${votesLabel}`,
+      sourceDomain: "producthunt.com",
+      feedTitle: "Product Hunt Top Today",
+      tier: "P1_CONTEXT" as const,
+      lang: "en",
+      rankingSignals: [rankingSignal],
+      engagement: {
+        score: post.votesCount,
+        comments: 0,
+      },
+    } satisfies RssItem;
+  });
+
+  console.log(
+    `[product_hunt_top] Got ${items.length} AI/dev top items (today=${todayPacificKey})`
+  );
+  return items;
 }

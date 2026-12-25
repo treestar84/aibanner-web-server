@@ -4,6 +4,14 @@ import { isExcludedKeyword } from "./keyword_exclusions";
 import type { PipelineMode } from "./mode";
 import { filterByAudienceRelevance } from "./audience_relevance";
 import { isKeywordBoostOnly } from "./keyword_boost_policy";
+import {
+  buildEvidenceNames,
+  classifyEvidence,
+  prepareArticle,
+  sharesSpecificWord,
+} from "./evidence_match";
+import { buildKeywordId, normalizeKeywordSurface } from "./keyword_slug";
+import { compareTopicNames, isSameTopicName, parseTopicIdentity } from "./topic_identity";
 
 // ─── Generic term filter (hard filter — safety net after LLM extraction) ─────
 
@@ -226,45 +234,6 @@ const CONTEXT_HEAD_HINTS = new Set([
 ]);
 const CONTEXT_HEAD_SUFFIX_RE = /(mode|feature|assistant|workflow|plugin|extension|integration|capability|voice|audio|chat|agent|모드|기능|업데이트|연동|통합|보이스|음성)$/i;
 
-function normalizeKeywordSurface(text: string): string {
-  return text
-    .normalize("NFKC")
-    .trim()
-    .replace(/([a-z])([A-Z])/g, "$1 $2")
-    .toLowerCase()
-    // qwen3.5 -> qwen 3.5 (버전 표기 토큰 분리)
-    .replace(/([a-z])(\d+(?:\.\d+)?)(?=\b)/gi, "$1 $2")
-    .replace(/[_\-·/]+/g, " ")
-    .replace(/[“”"'`~!@#$%^&*()+=[\]{}|\\:;<>?,]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function compactKeywordSurface(text: string): string {
-  return normalizeKeywordSurface(text).replace(/[.\s]+/g, "");
-}
-
-function trimMinorVariantSuffix(text: string): string {
-  const words = normalizeKeywordSurface(text).split(/\s+/).filter(Boolean);
-  while (words.length > 1 && MINOR_VARIANT_WORDS.has(words[words.length - 1])) {
-    words.pop();
-  }
-  return words.join(" ");
-}
-
-function extractVersionTokens(text: string): Set<string> {
-  const matches = normalizeKeywordSurface(text).match(/\d+(?:\.\d+){0,2}/g) ?? [];
-  return new Set(matches);
-}
-
-function extractAsciiCoreTokens(text: string): Set<string> {
-  const tokens = normalizeKeywordSurface(text)
-    .split(/\s+/)
-    .map((token) => token.replace(/[^a-z0-9]/g, ""))
-    .filter((token) => /[a-z]/.test(token) && token.length >= 3 && !MINOR_VARIANT_WORDS.has(token));
-  return new Set(tokens);
-}
-
 function hasHangulChars(text: string): boolean {
   return HANGUL_RE_CHAR.test(text);
 }
@@ -335,31 +304,6 @@ function cloneCandidate(candidate: KeywordCandidate): KeywordCandidate {
   };
 }
 
-// ─── Slugify ─────────────────────────────────────────────────────────────────
-
-function slugify(text: string): string {
-  const normalized = normalizeKeywordSurface(text);
-  const hasKorean = hasHangulChars(normalized);
-
-  if (!hasKorean) {
-    const ascii = normalized
-      .replace(/[^a-z0-9.\s]/g, " ")
-      .replace(/\./g, "_")
-      .replace(/\s+/g, "_")
-      .replace(/_+/g, "_")
-      .replace(/^_+|_+$/g, "");
-    if (ascii.replace(/_/g, "").length >= 2) return ascii;
-  }
-
-  // 한국어 포함 텍스트 또는 너무 짧은 ASCII → 충돌 방지 해시
-  let hash = 0;
-  const source = normalized || text;
-  for (let i = 0; i < source.length; i++) {
-    hash = ((hash << 5) - hash + source.charCodeAt(i)) >>> 0;
-  }
-  return `kw_${hash.toString(36)}`;
-}
-
 // ─── LLM Extraction Prompt ──────────────────────────────────────────────────
 
 const EXTRACTION_PROMPT = `You are a keyword extractor for a developer-focused AI trend tracker.
@@ -411,13 +355,20 @@ If YES → SKIP (it is evergreen/perennial, not trending). Only keep keywords th
 ## DUPLICATES
 Same topic different phrasing → extract ONE keyword only.
 "Ladybird Rust 채택" + "Ladybird Rust 도입" → "Ladybird Rust"
+Different version, tier or product word → SEPARATE keywords. Keep them in the name.
+"GPT-6 Sol" and "GPT-6 Luna", "Gemini CLI" and "Gemini Robotics" are different topics.
+
+## SOURCES
+"sources" = the numbers of the title lines this keyword comes from (1-5 numbers).
+List only titles that are actually ABOUT the keyword, not titles that merely mention it.
+"aliases" = other spellings of the SAME thing only. Never a broader or narrower name.
 
 Extract 20-35 keywords. Quality over quantity.
 
 Return JSON array only:
 [
-  {"keyword": "gpt-realtime-1.5 API", "aliases": ["gpt-realtime-1.5", "GPT Realtime API"]},
-  {"keyword": "Electrobun", "aliases": ["electrobun"]}
+  {"keyword": "gpt-realtime-1.5 API", "aliases": ["GPT Realtime 1.5 API"], "sources": [3, 17]},
+  {"keyword": "Electrobun", "aliases": ["electrobun"], "sources": [8]}
 ]`;
 
 // ─── Title Batching ─────────────────────────────────────────────────────────
@@ -477,6 +428,21 @@ function formatBatchForLLM(batch: TitleEntry[]): string {
 interface LLMKeyword {
   keyword: string;
   aliases: string[];
+  /** AI가 이 키워드를 뽑았다고 적은 기사(items의 위치). 확인을 거쳐야 근거가 된다. */
+  sourceItems?: number[];
+}
+
+/** AI가 적은 줄 번호를 기사 위치로 바꾼다. 범위를 벗어난 번호는 버린다. */
+function resolveSourceItems(raw: unknown, batch: readonly TitleEntry[]): number[] {
+  if (!Array.isArray(raw)) return [];
+  const indexes = raw
+    .map((line) => (Number.isInteger(line) ? batch[(line as number) - 1]?.index : undefined))
+    .filter((index): index is number => index !== undefined);
+  return [...new Set(indexes)].slice(0, 5);
+}
+
+function mergeSourceItems(...keywords: readonly LLMKeyword[]): number[] {
+  return [...new Set(keywords.flatMap((keyword) => keyword.sourceItems ?? []))];
 }
 
 async function extractKeywordsViaLLM(
@@ -509,7 +475,11 @@ async function extractKeywordsViaLLM(
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
           if (item.keyword && Array.isArray(item.aliases)) {
-            allKeywords.push(item);
+            allKeywords.push({
+              keyword: item.keyword,
+              aliases: item.aliases.filter((alias: unknown) => typeof alias === "string"),
+              sourceItems: resolveSourceItems(item.sources, batch),
+            });
           }
         }
       }
@@ -526,8 +496,9 @@ async function extractKeywordsViaLLM(
     if (existing) {
       const aliasSet = new Set([...existing.aliases, ...kw.aliases]);
       existing.aliases = [...aliasSet];
+      existing.sourceItems = mergeSourceItems(existing, kw);
     } else {
-      merged.set(key, { keyword: kw.keyword, aliases: [...kw.aliases] });
+      merged.set(key, { ...kw, aliases: [...kw.aliases] });
     }
   }
 
@@ -568,113 +539,65 @@ const MATCH_STOPWORDS = new Set([
   "의", "에", "을", "를", "이", "가", "와", "과",
 ]);
 
+/** 매칭된 기사 목록에서 점수 계산에 쓰는 값을 만든다. */
+function buildCandidate(
+  text: string,
+  matchedItems: ReadonlySet<number>,
+  items: readonly RssItem[]
+): KeywordCandidate {
+  const candidate: KeywordCandidate = {
+    text,
+    count: matchedItems.size,
+    domains: new Set(),
+    matchedItems: new Set(matchedItems),
+    latestAt: new Date(0),
+    tier: "P2_RAW",
+    domainBonus: 0,
+    authorityOverride: 0,
+  };
+  for (const index of matchedItems) {
+    const item = items[index];
+    candidate.domains.add(item.sourceDomain);
+    if (item.publishedAt > candidate.latestAt) candidate.latestAt = item.publishedAt;
+    if ((TIER_ORDER[item.tier] ?? 9) < (TIER_ORDER[candidate.tier] ?? 9)) candidate.tier = item.tier;
+    for (const signal of item.rankingSignals ?? []) {
+      candidate.domainBonus = Math.max(candidate.domainBonus, signal.domainBonus ?? 0);
+      candidate.authorityOverride = Math.max(candidate.authorityOverride, signal.authorityOverride ?? 0);
+    }
+  }
+  return candidate;
+}
+
 /**
- * 검색어가 haystack에 매칭되는지 판단한다.
+ * 키워드마다 "그 소식을 다룬 글"만 고른다.
  *
- * - 단일 단어(또는 2자 이하): whole-word 또는 substring 매칭
- * - 복합 구(2단어 이상): MATCH_STOPWORDS를 제외한 모든 유의미한 단어가
- *   haystack에 존재해야 매칭 (순서 무관).
- *   이를 통해 "Claude Code Teams"가 "Claude Code introduces Teams feature"에도 매칭된다.
+ * 제목에 이름이 그대로 있으면 근거다. 요약에만 스치거나 낱말이 흩어진 글은, 키워드를 뽑은
+ * AI가 바로 그 제목에서 뽑았다고 적은 경우에만 근거로 친다. 나머지는 버린다.
  */
-function termMatchesHaystack(term: string, haystack: string): boolean {
-  const lowerTerm = term.toLowerCase();
-
-  // 짧은 단어: whole-word 매칭
-  if (lowerTerm.length <= 2) {
-    const regex = new RegExp(
-      `\\b${lowerTerm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`
-    );
-    return regex.test(haystack);
-  }
-
-  const words = lowerTerm
-    .split(/\s+/)
-    .filter((w) => w.length >= 3 && !MATCH_STOPWORDS.has(w));
-
-  if (words.length <= 1) {
-    // 단일 유의미 단어: substring 매칭
-    return haystack.includes(lowerTerm);
-  }
-
-  // 복합 구: 모든 유의미한 단어가 haystack에 존재해야 함
-  return words.every((w) => haystack.includes(w));
-}
-
-// 한국어 음차가 포함된 키워드에서 ASCII 부분만 추출하여 추가 검색어 생성
-// "OpenAI gpt-리얼타임-1.5 API" → "OpenAI gpt- -1.5 API" → "OpenAI gpt 1.5 API"
-const KOREAN_RE = /[\uAC00-\uD7AF\u3130-\u318F\u1100-\u11FF]+/g;
-
-function generateAsciiVariants(keyword: string, aliases: string[]): string[] {
-  const variants: string[] = [];
-  for (const text of [keyword, ...aliases]) {
-    if (!KOREAN_RE.test(text)) continue;
-    KOREAN_RE.lastIndex = 0; // reset regex state
-    const ascii = text
-      .replace(KOREAN_RE, " ")
-      .replace(/[-·]\s/g, " ")
-      .replace(/\s[-·]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (ascii.length >= 3) variants.push(ascii);
-  }
-  return variants;
-}
-
-function matchKeywordsToItems(
-  keywords: LLMKeyword[],
-  items: RssItem[]
+export function matchKeywordsToItems(
+  keywords: readonly LLMKeyword[],
+  items: readonly RssItem[]
 ): Map<string, KeywordCandidate> {
   const result = new Map<string, KeywordCandidate>();
+  const articles = items.map((item) => (isKeywordBoostOnly(item) ? null : prepareArticle(item)));
 
   for (const kw of keywords) {
-    const asciiVariants = generateAsciiVariants(kw.keyword, kw.aliases);
-    const searchTerms = [kw.keyword, ...kw.aliases, ...asciiVariants];
-    const candidate: KeywordCandidate = {
-      text: kw.keyword,
-      count: 0,
-      domains: new Set(),
-      matchedItems: new Set<number>(),
-      latestAt: new Date(0),
-      tier: "P2_RAW",
-      domainBonus: 0,
-      authorityOverride: 0,
-    };
+    const names = buildEvidenceNames(kw.keyword, kw.aliases);
+    const declared = new Set(kw.sourceItems ?? []);
+    const matched = new Set<number>();
 
-    for (let idx = 0; idx < items.length; idx++) {
-      const item = items[idx];
-      if (isKeywordBoostOnly(item)) continue;
-      const haystack = `${item.title} ${item.summary}`.toLowerCase();
-      const matched = searchTerms.some((term) =>
-        termMatchesHaystack(term, haystack)
-      );
-
-      if (matched) {
-        candidate.matchedItems.add(idx);
-        candidate.domains.add(item.sourceDomain);
-        if (item.publishedAt > candidate.latestAt) {
-          candidate.latestAt = item.publishedAt;
-        }
-        // 최고 tier 유지
-        if ((TIER_ORDER[item.tier] ?? 9) < (TIER_ORDER[candidate.tier] ?? 9)) {
-          candidate.tier = item.tier;
-        }
-        if (item.rankingSignals) {
-          for (const signal of item.rankingSignals) {
-            candidate.domainBonus = Math.max(
-              candidate.domainBonus,
-              signal.domainBonus ?? 0
-            );
-            candidate.authorityOverride = Math.max(
-              candidate.authorityOverride,
-              signal.authorityOverride ?? 0
-            );
-          }
-        }
+    articles.forEach((article, index) => {
+      if (!article) return;
+      const strength = classifyEvidence(names, article);
+      if (
+        strength === "title" ||
+        (declared.has(index) && (strength === "mention" || sharesSpecificWord(names, article)))
+      ) {
+        matched.add(index);
       }
-    }
+    });
 
-    candidate.count = candidate.matchedItems.size;
-    result.set(kw.keyword.toLowerCase(), candidate);
+    result.set(kw.keyword.toLowerCase(), buildCandidate(kw.keyword, matched, items));
   }
 
   return result;
@@ -689,42 +612,30 @@ const TRAILING_ACTION_WORDS = new Set([
   "adoption", "adopted", "integration", "integrated",
 ]);
 
-function deduplicateKeywords(keywords: LLMKeyword[]): LLMKeyword[] {
-  function getCore(kw: string): string {
-    const words = normalizeKeywordSurface(kw).split(/\s+/).filter(Boolean);
-    if (words.length >= 2 && TRAILING_ACTION_WORDS.has(words[words.length - 1])) {
-      return compactKeywordSurface(words.slice(0, -1).join(" "));
-    }
-    return compactKeywordSurface(trimMinorVariantSuffix(words.join(" ")));
-  }
-  const coreMap = new Map<string, LLMKeyword>();
+export function deduplicateKeywords(keywords: readonly LLMKeyword[]): LLMKeyword[] {
+  // "Ladybird Rust 도입"과 "Ladybird Rust 채택"은 한 소식이다. 버전·등급·제품 단어는 지우지 않는다.
+  const topicKey = (text: string): string => {
+    const words = text.trim().split(/\s+/);
+    const hasAction = words.length >= 2 && TRAILING_ACTION_WORDS.has(words[words.length - 1].toLowerCase());
+    return parseTopicIdentity(hasAction ? words.slice(0, -1).join(" ") : text).key;
+  };
+  const byTopic = new Map<string, LLMKeyword>();
   for (const kw of keywords) {
-    const core = getCore(kw.keyword);
-    const existing = coreMap.get(core);
-    if (existing) {
+    const key = topicKey(kw.keyword);
+    const existing = byTopic.get(key);
+    if (existing && compareTopicNames(existing.keyword, kw.keyword) !== "different") {
       existing.aliases = [...new Set([...existing.aliases, ...kw.aliases, kw.keyword])];
+      existing.sourceItems = mergeSourceItems(existing, kw);
     } else {
-      coreMap.set(core, { ...kw, aliases: [...kw.aliases] });
+      byTopic.set(existing ? `${key}|${kw.keyword.toLowerCase()}` : key, { ...kw, aliases: [...kw.aliases] });
     }
   }
-  return [...coreMap.values()];
+  return [...byTopic.values()];
 }
 
-interface KeywordSignals {
-  normalizedForms: Set<string>;
-  compactForms: Set<string>;
-  versionTokens: Set<string>;
-  asciiCoreTokens: Set<string>;
+interface KeywordScripts {
   hasHangul: boolean;
   hasAscii: boolean;
-}
-
-function intersectsSet<T>(a: Set<T>, b: Set<T>): boolean {
-  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
-  for (const value of small) {
-    if (large.has(value)) return true;
-  }
-  return false;
 }
 
 function jaccardOverlap(a: Set<number>, b: Set<number>): number {
@@ -735,48 +646,13 @@ function jaccardOverlap(a: Set<number>, b: Set<number>): number {
   return intersection / union;
 }
 
-function buildKeywordSignals(keyword: LLMKeyword): KeywordSignals {
-  const normalizedForms = new Set<string>();
-  const compactForms = new Set<string>();
-  const versionTokens = new Set<string>();
-  const asciiCoreTokens = new Set<string>();
-  let hasHangul = false;
-  let hasAscii = false;
-
-  for (const value of [keyword.keyword, ...keyword.aliases]) {
-    const normalized = normalizeKeywordSurface(value);
-    if (!normalized) continue;
-
-    const trimmedVariant = trimMinorVariantSuffix(normalized);
-    for (const form of [normalized, trimmedVariant]) {
-      if (!form) continue;
-      normalizedForms.add(form);
-      const compact = compactKeywordSurface(form);
-      if (compact) compactForms.add(compact);
-      for (const version of extractVersionTokens(form)) {
-        versionTokens.add(version);
-      }
-      for (const token of extractAsciiCoreTokens(form)) {
-        asciiCoreTokens.add(token);
-      }
-    }
-
-    if (hasHangulChars(value)) hasHangul = true;
-    if (hasAsciiChars(value)) hasAscii = true;
-  }
-
-  return {
-    normalizedForms,
-    compactForms,
-    versionTokens,
-    asciiCoreTokens,
-    hasHangul,
-    hasAscii,
-  };
+function readKeywordScripts(keyword: LLMKeyword): KeywordScripts {
+  const texts = [keyword.keyword, ...keyword.aliases];
+  return { hasHangul: texts.some(hasHangulChars), hasAscii: texts.some(hasAsciiChars) };
 }
 
 function chooseCanonicalKeyword(
-  entries: Array<{ keyword: LLMKeyword; candidate: KeywordCandidate; signals: KeywordSignals }>
+  entries: Array<{ keyword: LLMKeyword; candidate: KeywordCandidate; scripts: KeywordScripts }>
 ): string {
   const sorted = [...entries].sort((a, b) => {
     const aNormalized = normalizeKeywordSurface(a.keyword.keyword);
@@ -795,8 +671,8 @@ function chooseCanonicalKeyword(
     })();
 
     const scoreA =
-      (a.signals.hasAscii ? 40 : 0) +
-      (!a.signals.hasHangul ? 10 : 0) +
+      (a.scripts.hasAscii ? 40 : 0) +
+      (!a.scripts.hasHangul ? 10 : 0) +
       (/[a-z]\s+\d+(?:\.\d+)?/i.test(aNormalized) ? 8 : 0) +
       Math.min(aAnchorTokens, 4) * 5 +
       Math.min(a.candidate.matchedItems.size, 20) +
@@ -804,8 +680,8 @@ function chooseCanonicalKeyword(
       (aContextDependent ? 14 : 0) -
       (MINOR_VARIANT_WORDS.has(aLastWord) ? 6 : 0);
     const scoreB =
-      (b.signals.hasAscii ? 40 : 0) +
-      (!b.signals.hasHangul ? 10 : 0) +
+      (b.scripts.hasAscii ? 40 : 0) +
+      (!b.scripts.hasHangul ? 10 : 0) +
       (/[a-z]\s+\d+(?:\.\d+)?/i.test(bNormalized) ? 8 : 0) +
       Math.min(bAnchorTokens, 4) * 5 +
       Math.min(b.candidate.matchedItems.size, 20) +
@@ -855,24 +731,24 @@ function mergeKeywordCandidates(
   };
 }
 
-function shouldMergeKeywordEntries(
-  left: { signals: KeywordSignals; candidate: KeywordCandidate },
-  right: { signals: KeywordSignals; candidate: KeywordCandidate }
+/**
+ * 같은 회차에서 두 키워드를 한 소식으로 합칠지 정한다. 이름이 어긋나면(버전, 등급, 제품 단어)
+ * 기사가 겹쳐도 합치지 않는다. 한 기사가 여러 제품을 함께 다루는 일이 흔하기 때문이다.
+ */
+export function shouldMergeKeywordEntries(
+  left: { keyword: Pick<LLMKeyword, "keyword">; candidate: KeywordCandidate },
+  right: { keyword: Pick<LLMKeyword, "keyword">; candidate: KeywordCandidate }
 ): boolean {
-  if (intersectsSet(left.signals.compactForms, right.signals.compactForms)) return true;
-  if (intersectsSet(left.signals.normalizedForms, right.signals.normalizedForms)) return true;
+  const relation = compareTopicNames(left.keyword.keyword, right.keyword.keyword);
+  if (relation === "same") return true;
+  if (relation === "different") return false;
 
   const overlap = jaccardOverlap(left.candidate.matchedItems, right.candidate.matchedItems);
-  const shareVersion = intersectsSet(left.signals.versionTokens, right.signals.versionTokens);
-  const shareAsciiCore = intersectsSet(left.signals.asciiCoreTokens, right.signals.asciiCoreTokens);
-  const crossScript =
-    (left.signals.hasHangul && right.signals.hasAscii) ||
-    (right.signals.hasHangul && left.signals.hasAscii);
-
-  if (overlap >= 0.92 && (shareVersion || shareAsciiCore || crossScript)) return true;
-  if (overlap >= 0.8 && shareVersion && (shareAsciiCore || crossScript)) return true;
-  if (overlap >= 0.75 && shareAsciiCore && (shareVersion || crossScript)) return true;
-  return false;
+  if (relation === "related") return overlap >= 0.8;
+  // 이름으로 알 수 없으면 두 건 이상을 똑같이 다룰 때만 합친다. 여러 소식을 묶어 전하는
+  // 뉴스레터 한 건 때문에 남남인 소식이 합쳐지지 않게 한다.
+  const shared = getSetIntersectionSize(left.candidate.matchedItems, right.candidate.matchedItems);
+  return shared >= 2 && overlap >= 0.8;
 }
 
 function normalizeAlias(alias: string): string {
@@ -897,46 +773,27 @@ function consolidateKeywordVariants(
       domainBonus: 0,
       authorityOverride: 0,
     },
-    signals: buildKeywordSignals(keyword),
+    scripts: readKeywordScripts(keyword),
   }));
 
-  const parent = entries.map((_, idx) => idx);
-
-  const find = (index: number): number => {
-    if (parent[index] === index) return index;
-    parent[index] = find(parent[index]);
-    return parent[index];
-  };
-
-  const union = (a: number, b: number): void => {
-    const rootA = find(a);
-    const rootB = find(b);
-    if (rootA !== rootB) parent[rootB] = rootA;
-  };
-
-  for (let i = 0; i < entries.length; i++) {
-    for (let j = i + 1; j < entries.length; j++) {
-      if (shouldMergeKeywordEntries(entries[i], entries[j])) {
-        union(i, j);
-      }
-    }
-  }
-
-  const grouped = new Map<number, typeof entries>();
-  for (let i = 0; i < entries.length; i++) {
-    const root = find(i);
-    const current = grouped.get(root);
-    if (current) {
-      current.push(entries[i]);
-    } else {
-      grouped.set(root, [entries[i]]);
-    }
+  const grouped: Array<typeof entries> = [];
+  for (const entry of entries) {
+    // "GPT-6"를 다리 삼아 "GPT-6 Sol"과 "GPT-6 Luna"가 한 묶음이 되지 않도록 전원과 비교한다.
+    const group = grouped.find(
+      (members) =>
+        members.some((member) => shouldMergeKeywordEntries(member, entry)) &&
+        members.every(
+          (member) => compareTopicNames(member.keyword.keyword, entry.keyword.keyword) !== "different"
+        )
+    );
+    if (group) group.push(entry);
+    else grouped.push([entry]);
   }
 
   const mergedKeywords: LLMKeyword[] = [];
   const mergedCandidates = new Map<string, KeywordCandidate>();
 
-  for (const group of grouped.values()) {
+  for (const group of grouped) {
     const canonicalKeyword = chooseCanonicalKeyword(group);
     const mergedCandidate = mergeKeywordCandidates(canonicalKeyword, group);
 
@@ -955,6 +812,7 @@ function consolidateKeywordVariants(
     const keywordItem: LLMKeyword = {
       keyword: canonicalKeyword,
       aliases: [...aliasByKey.values()],
+      sourceItems: mergeSourceItems(...group.map((entry) => entry.keyword)),
     };
 
     const existing = mergedCandidates.get(canonicalKeyword.toLowerCase());
@@ -987,6 +845,7 @@ const SEMANTIC_MERGE_PROMPT = `You merge keywords that refer to the SAME event, 
 ## Rules
 - Group keywords ONLY if they clearly describe the same specific event/product/announcement.
 - Do NOT group keywords just because they are in the same domain (e.g. "GPT-5" and "OpenAI DevDay" are separate).
+- Different versions, tiers or product words are DIFFERENT: "GPT-6 Sol" / "GPT-6 Luna", "Codex CLI 0.163" / "Codex CLI 0.157", "Gemini CLI" / "Gemini Robotics".
 - Each group must have a "canonical" keyword (the clearest, most specific one) and "merge" (the rest).
 - Only output groups with 2+ keywords. Singletons are omitted.
 
@@ -1001,6 +860,20 @@ Return JSON array only:
 ]
 
 If no keywords should be merged, return: []`;
+
+/** AI가 "같은 소식"이라고 한 짝을 그대로 믿지 않는다. 이름이 어긋나면 거절하고, 애매하면 기사가 절반 이상 겹쳐야 한다. */
+export function canAbsorbByMeaning(
+  canonical: string,
+  other: string,
+  candidateMap: ReadonlyMap<string, KeywordCandidate>
+): boolean {
+  const relation = compareTopicNames(canonical, other);
+  if (relation === "same") return true;
+  if (relation === "different") return false;
+  const left = candidateMap.get(canonical)?.matchedItems ?? new Set<number>();
+  const right = candidateMap.get(other)?.matchedItems ?? new Set<number>();
+  return jaccardOverlap(left, right) >= 0.5;
+}
 
 async function semanticMergeKeywords(
   keywords: LLMKeyword[],
@@ -1041,8 +914,12 @@ async function semanticMergeKeywords(
 
       for (const m of group.merge) {
         const mLower = m.toLowerCase();
-        // merge 대상도 실제 키워드 목록에 있어야 함
-        if (keywords.some((kw) => kw.keyword.toLowerCase() === mLower)) {
+        // merge 대상도 실제 키워드 목록에 있어야 하고, 이름이나 기사가 같은 소식임을 보여야 한다.
+        if (
+          mLower !== canonicalLower &&
+          keywords.some((kw) => kw.keyword.toLowerCase() === mLower) &&
+          canAbsorbByMeaning(canonicalLower, mLower, candidateMap)
+        ) {
           mergeTarget.set(mLower, canonicalLower);
         }
       }
@@ -1097,7 +974,7 @@ async function semanticMergeKeywords(
 
           // aliases 합치기
           const allAliases = new Set([...kw.aliases, ...additionalAliases]);
-          outputKeywords.push({ keyword: kw.keyword, aliases: [...allAliases] });
+          outputKeywords.push({ ...kw, aliases: [...allAliases] });
         } else {
           outputKeywords.push(kw);
         }
@@ -1149,7 +1026,8 @@ function mergeCandidates(candidates: KeywordCandidate[], text: string): KeywordC
 
 function enrichContextDependentKeywords(
   keywords: LLMKeyword[],
-  candidateMap: Map<string, KeywordCandidate>
+  candidateMap: Map<string, KeywordCandidate>,
+  items: readonly RssItem[]
 ): { keywords: LLMKeyword[]; candidateMap: Map<string, KeywordCandidate> } {
   type Entry = {
     keyword: LLMKeyword;
@@ -1273,17 +1151,14 @@ function enrichContextDependentKeywords(
       continue;
     }
 
-    const enrichedKeyword: LLMKeyword = {
-      keyword: enrichedText,
-      aliases: [
-        ...bestCompanion.keyword.aliases,
-        ...entry.keyword.aliases,
-        entry.keyword.keyword,
-      ],
-    };
-    const enrichedCandidate = mergeCandidates(
-      [bestCompanion.candidate, entry.candidate],
-      enrichedText
+    // 새로 만든 이름("Codex" + "voice mode")의 근거는 둘을 함께 다룬 글뿐이다.
+    // 한쪽만 다룬 글과 짝의 별칭까지 물려주면 다른 소식이 근거로 섞인다.
+    const enrichedKeyword: LLMKeyword = { keyword: enrichedText, aliases: [] };
+    const companionItems = bestCompanion.candidate.matchedItems;
+    const enrichedCandidate = buildCandidate(
+      enrichedText,
+      new Set([...entry.candidate.matchedItems].filter((index) => companionItems.has(index))),
+      items
     );
     upsertOutput(enrichedKeyword, enrichedCandidate);
     console.log(
@@ -1408,7 +1283,7 @@ export async function normalizeKeywords(
   });
   console.log(`[keywords] After exact_exclusion: ${semanticMerged.keywords.length} → ${llmKeywords.length} keywords`);
 
-  const enriched = enrichContextDependentKeywords(llmKeywords, semanticMerged.candidateMap);
+  const enriched = enrichContextDependentKeywords(llmKeywords, semanticMerged.candidateMap, items);
   console.log(
     `[keywords] After context_enrich: ${llmKeywords.length} → ${enriched.keywords.length} keywords`
   );
@@ -1477,9 +1352,10 @@ export async function normalizeKeywords(
 
     console.log(`[keywords] KEEP (count=${candidate.count}, tier=${candidate.tier}): "${kw.keyword}"`);
     result.push({
-      keywordId: slugify(kw.keyword),
+      keywordId: buildKeywordId(kw.keyword),
       keyword: kw.keyword,
-      aliases: kw.aliases,
+      // 저장되는 별칭은 다음 회차의 검색과 이름표에 쓰인다. 같은 소식의 다른 표기만 남긴다.
+      aliases: kw.aliases.filter((alias) => isSameTopicName(kw.keyword, alias)),
       candidates: candidate,
     });
   }

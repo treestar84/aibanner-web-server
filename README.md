@@ -25,10 +25,10 @@ AI 트렌드 키워드를 수집/랭킹/요약해서 웹 화면과 API로 제공
 - 크론: `GET|POST /api/cron/snapshot` + `CRON_SECRET` 인증
 - 운영 스케줄:
   - realtime: **KST 09:10 / 11:10 / 13:10 / 15:10**
-- 보관 정책: retention 실행(상세 90일, 집계 365일 기본)
-- 전문(全文) 보강: Top10 신규 키워드의 news 상위 2개 소스를 Jina Reader로 전문 수집해 요약 품질 강화. 실패/미설정 시 기존 스니펫 요약으로 자동 폴백
-- 검색 폴백: Tavily 실패·0건 시 Exa REST 폴백(`EXA_API_KEY` 미설정 시 비활성)
-- 소셜 소스 확장: Bluesky 도메인 검색 6종 + 검증된 큐레이션 계정 7종, Reddit 서브레딧 16종
+- 보관 정책: 하루 한 번 정리(상세 90일, 집계 365일 기본). 마지막 성공 뒤 20시간이 지난 첫 실행에서 서버가 스스로 돈다
+- 전문(全文) 보강: 요약을 쓰기 전에 기사 2개의 본문을 원문 페이지에서 직접 읽는다. 직접 읽지 못하면 Jina Reader, 그것도 안 되면 발췌문으로 쓴다
+- 검색 한도: 남은 Tavily 한도를 남은 회차로 나눠 회차마다 쓸 양을 정한다. 새 소식에만 1~2회 검색하고, 이어지는 소식은 검색하지 않는다. 한도가 없으면 Exa를 쓴다(`EXA_API_KEY` 미설정 시 비활성)
+- 소셜 소스 확장: Bluesky 도메인 검색 6종 + 검증된 큐레이션 계정 7종
 - 신규 키워드 로컬라이즈 배치화: 분류/번역/자연화 LLM 호출을 스냅샷당 최대 4회 배치로 처리(기존 신규 키워드 1건당 최대 3회 순차 호출 대비 절감), 저장 결과는 기존과 동일
 - Jina 전문 수집 실패 사유별 로그(`httpErr`/`netErr`/`tooShort`/도메인 스킵)로 관측성 강화
 - `/api/v1/search` 성공 응답에 `Cache-Control: public, s-maxage=30, stale-while-revalidate=15` 적용 — Vercel Edge 캐시로 동일 검색어 재요청 시 DB/Tavily 호출 절감
@@ -94,38 +94,35 @@ scripts/db/migrate.ts            # DB 마이그레이션
 
 ## 파이프라인 요약
 
-1. 다중 소스 수집: RSS/HN/GDELT/GitHub/YouTube/Changelog/Product Hunt/Techmeme/Google Alerts/Reddit/OpenRouter/Hugging Face/Vendor Announcements/Bluesky
+1. 다중 소스 수집: 아래 "키워드 수집 루트" 표 참고
 2. 키워드 추출/정규화: OpenAI + 하드 필터
 3. 점수화/랭킹: recency/frequency/authority/internal
-4. 소스 수집: Tavily + Naver 한국 자료 보강 + OG 이미지 보강 + 타입 분류
+4. 소스 수집: 원본 기사 + Tavily + Naver 한국 자료 보강 + OG 이미지 보강 + 타입 분류
 5. YouTube 추천 영상 수집: 채널 RSS + 영상 HTML metadata prefix 파싱으로 duration/type 보강
 6. 저장: snapshots/keywords/sources/youtube_videos
 7. 정리: retention + daily stats 집계 + 90일 지난 YouTube 영상 삭제
 
 ## 키워드 수집 루트
 
-`src/lib/pipeline/snapshot.ts`의 `SOURCE_PLANS` 기준 키워드 후보 수집 루트는 16개입니다. `youtube_recommend_source.ts`는 별도 추천 영상 저장 루트라 이 개수에 포함하지 않습니다.
+`src/lib/pipeline/snapshot.ts`의 `SOURCE_PLANS` 기준 키워드 후보 수집 루트는 14개입니다. 배열 순서는 같은 주소가 겹쳤을 때 남길 우선순위입니다. `youtube_recommend_source.ts`는 별도 추천 영상 저장 루트라 이 개수에 포함하지 않습니다.
 
 | key | 신호 | tier/역할 | 주요 안전장치 |
 |---|---|---|---|
 | `product_hunt_top` | Product Hunt 상위 제품 | 제품/도구 신호 | Top feed 중심, 기존 랭킹 필터 적용 |
 | `rss` | AI/테크 RSS 피드 | 뉴스/공식/커뮤니티 혼합 | 피드 allowlist와 기존 RSS 중복 제거 |
-| `hn` | Hacker News | 커뮤니티 | Algolia 기반 AI 관련 쿼리 |
-| `gdelt` | 글로벌 뉴스 | 뉴스 | 언어별 GDELT 검색, 기간 윈도우 적용 |
+| `hn` | Hacker News | 커뮤니티 | 첫 화면, 30점 이상 Show HN, AI 관련 검색 |
 | `github` | GitHub repo 검색 | 개발자 신호 | 토큰 없으면 skip, 쿼리 그룹 단위 수집 |
-| `github_md` | GitHub 문서/README 변화 | 개발자 신호 | 최근 파일 중심 |
 | `youtube` | AI 관련 YouTube 업로드 | 영상 신호 | 채널 RSS 기반 |
 | `github_releases` | GitHub 릴리즈 | 릴리즈 신호 | 릴리즈 도메인/시간 기준 |
-| `changelog` | 제품 changelog | 릴리즈 신호 | 기존 changelog 패턴 |
+| `changelog` | Claude API·Gemini API 공식 변경 기록 | 릴리즈 신호 | 날짜 형식이 바뀌면 실패로 기록 |
 | `techmeme` | Techmeme | 큐레이션 뉴스 | 최신 항목 중심 |
-| `google_alerts` | Google Alerts RSS | 검색 알림 | Alerts RSS 파싱 |
-| `reddit` | Reddit | 커뮤니티/SNS | OAuth 실패 시 skip, hot/rising 분리 |
+| `reddit` | Reddit | 커뮤니티/SNS | 승인받은 API 자격 증명이 없으면 요청하지 않음 |
 | `openrouter` | OpenRouter 신규 모델 등록 | `P1_CONTEXT` | `:free` variant 병합, `~alias` 제외 |
 | `huggingface` | Hugging Face 신규 모델 드랍 | 공식 org `P1`, 그 외 `COMMUNITY` | `createdAt` 최근성 필수, uncensored/GGUF 재업로드 차단, 비공식 org likes 50 이상 |
 | `vendor_announcements` | Cursor/OpenAI 공식 공지 | `P0_CURATED` | pinned 옛글 `created_at` 필터, 벤더명 prefix로 키워드 맥락 보장 |
 | `bluesky` | SNS발 신도구/신모델 | `COMMUNITY` | GitHub/HF 링크 도메인 필터, 큐레이션 계정 3종, 검색 채널 engagement 3 이상, AI 관련성 정규식 |
 
-운영 로그는 `[snapshot] Got N items (...)`의 소스별 카운트로 확인합니다. 신규 4루트 효과와 함께 `reddit`, `google_alerts` 복구 효과가 섞일 수 있으므로 품질 변화를 볼 때 소스별 카운트를 먼저 분리해서 봅니다.
+운영 로그는 회차마다 소스별로 한 줄씩 남는 `[sources]`로 확인합니다. `ok`(정상), `empty`(정상이지만 새 글 없음), `partial`(일부 실패), `failed`(모두 실패), `disabled`(키 없음)를 구분합니다. 실패한 소스는 다음 회차에 같은 기간을 다시 수집합니다.
 
 ## 로컬 실행
 
@@ -155,12 +152,12 @@ npm run db:migrate
 
 - `CRON_SECRET`
 - `TAVILY_API_KEY` (글로벌 출처 보강)
-- `OPENAI_MODEL` (기본 `gpt-4o-mini`)
+- `OPENAI_MODEL` (기본 `gpt-4o-mini`), `OPENAI_SUMMARY_MODEL` (소식 요약 전용, 기본 `gpt-6-luna`)
 - `GITHUB_TOKEN` (GitHub 소스 수집 품질/한도 개선)
 - `PRODUCT_HUNT_TOKEN` (Product Hunt Top Products Launching Today 반영)
 - `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET` (선택, 한국 뉴스/블로그/카페 보강)
-- `JINA_API_KEY` (선택, 상위 소스 전문(全文) 수집 — 무키도 동작하나 rate limit 낮음), `JINA_READER_ENABLED`(기본 true), `JINA_FULLTEXT_MAX_CHARS`(기본 6000)
-- `EXA_API_KEY` (선택, Tavily 실패/0건 시 검색 폴백 — 미설정 시 비활성)
+- `JINA_API_KEY` (선택, 원문을 직접 읽지 못한 글에만 사용), `JINA_READER_ENABLED`(기본 true), `JINA_FULLTEXT_MAX_CHARS`(기본 6000)
+- `EXA_API_KEY` (선택, Tavily 한도가 없거나 실패했을 때 검색 — 미설정 시 비활성)
 - `PIPELINE_*`, `TAVILY_*`, `NAVER_*`, `RETENTION_*` 튜닝 값
 
 랭킹 품질 정책은 기본적으로 shadow-only입니다. 운영 반영은 `PIPELINE_SOURCE_QUALITY_ENABLED`, `PIPELINE_GENERIC_CONTEXT_POLICY_ENABLED`, `PIPELINE_REPEAT_EXPOSURE_POLICY_ENABLED`, `PIPELINE_TOP20_LIGHTWEIGHT_GUARD_ENABLED`를 단계적으로 켜고, 문제가 있으면 `PIPELINE_QUALITY_SHADOW_ONLY=1`과 각 플래그 `0`으로 rollback합니다.
@@ -182,4 +179,4 @@ cp .env.example .env.local
 ## 주의 (현 시점 코드 기준)
 
 - `keyword_aliases` 테이블은 검색 join에 쓰이며 스냅샷 처리 시 canonical/ko/en alias를 upsert합니다.
-- `.env.example`에 일부 미사용 키가 남아 있습니다(`UPSTASH_*`, `RATE_LIMIT_RPM`, `TAVILY_WEB_RESULTS`).
+- `.env.example`에 일부 미사용 키가 남아 있습니다(`UPSTASH_*`, `RATE_LIMIT_RPM`).

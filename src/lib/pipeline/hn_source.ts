@@ -1,5 +1,6 @@
 import type { RssItem } from "./rss";
 import { buildDynamicQuery } from "./dynamic_query";
+import { collectParts, type SourceReport } from "./source_report";
 
 interface HnHit {
   objectID: string;
@@ -31,54 +32,36 @@ function mapHit(h: HnHit, tier: RssItem["tier"], feedTitle: string): RssItem {
   };
 }
 
-async function fetchHnFrontPage(): Promise<RssItem[]> {
-  try {
-    const res = await fetch(
-      "https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=30",
-      { signal: AbortSignal.timeout(10000) }
-    );
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data: HnResponse = await res.json();
-    return data.hits
-      .filter((h) => h.url && h.title)
-      .map((h) => mapHit(h, "P1_CONTEXT", "HackerNews FrontPage"));
-  } catch (err) {
-    console.warn("[hn_source] FrontPage failed:", (err as Error).message);
-    return [];
-  }
+async function searchHn(path: string): Promise<HnHit[]> {
+  const res = await fetch(`https://hn.algolia.com/api/v1/${path}`, { signal: AbortSignal.timeout(10000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return ((await res.json()) as HnResponse).hits.filter((hit) => hit.url && hit.title);
 }
 
-export async function collectHnItems(windowHours = 72): Promise<RssItem[]> {
-  try {
-    const query = await buildDynamicQuery();
-    const since = Math.floor(
-      (Date.now() - windowHours * 60 * 60 * 1000) / 1000
-    );
-    const url = `https://hn.algolia.com/api/v1/search_by_date?query=${encodeURIComponent(query)}&tags=story&numericFilters=created_at_i>${since}&hitsPerPage=100`;
-
-    const [searchRes, frontPageItems] = await Promise.all([
-      fetch(url, { signal: AbortSignal.timeout(10000) }),
-      fetchHnFrontPage(),
-    ]);
-
-    if (!searchRes.ok) throw new Error(`HTTP ${searchRes.status}`);
-    const data: HnResponse = await searchRes.json();
-
-    const searchItems = data.hits
-      .filter((h) => h.url && h.title)
-      .map((h) => mapHit(h, "COMMUNITY", "HackerNews"));
-
-    // URL 중복 제거 (front_page 우선 — tier가 높음)
-    const seen = new Set<string>();
-    const merged: RssItem[] = [];
-    for (const item of [...frontPageItems, ...searchItems]) {
-      if (seen.has(item.link)) continue;
-      seen.add(item.link);
-      merged.push(item);
-    }
-    return merged;
-  } catch (err) {
-    console.warn("[hn_source] Failed:", (err as Error).message);
-    return [];
-  }
+export async function collectHnItems(windowHours = 72): Promise<SourceReport> {
+  const since = Math.floor(Date.now() / 1000 - windowHours * 3600);
+  // 같은 글이 겹치면 앞에 적은 쪽을 쓴다. 첫 화면에 오른 글의 등급이 더 높다.
+  return collectParts([
+    {
+      name: "front page",
+      collect: async () =>
+        (await searchHn("search?tags=front_page&hitsPerPage=30"))
+          .map((hit) => mapHit(hit, "P1_CONTEXT", "HackerNews FrontPage")),
+    },
+    {
+      name: "Show HN",
+      collect: async () =>
+        (await searchHn(`search_by_date?tags=show_hn&numericFilters=created_at_i>${since},points>=30&hitsPerPage=20`))
+          .map((hit) => mapHit(hit, "COMMUNITY", "Show HN (AI/Dev)")),
+    },
+    {
+      name: "search",
+      collect: async () => {
+        const query = encodeURIComponent(await buildDynamicQuery());
+        return (await searchHn(
+          `search_by_date?query=${query}&tags=story&numericFilters=created_at_i>${since}&hitsPerPage=100`
+        )).map((hit) => mapHit(hit, "COMMUNITY", "HackerNews"));
+      },
+    },
+  ]);
 }

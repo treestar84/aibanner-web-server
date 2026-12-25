@@ -1,6 +1,7 @@
 import { safeFetchBytes } from "../safe-fetch";
 import Parser from "rss-parser";
 import type { KeywordBoostSource } from "./keyword_boost_policy";
+import { collectParts, type SourceReport } from "./source_report";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -10,6 +11,8 @@ export interface RssFeedConfig {
   title: string;
   tier: "P0_CURATED" | "P1_CONTEXT" | "P2_RAW" | "COMMUNITY";
   lang?: "ko" | "en" | "ja" | "zh" | "other";
+  /** Source-local offset for timezone-free numeric timestamps only. */
+  assumedTimezoneOffset?: string;
 }
 
 export interface RssRankingSignal {
@@ -43,7 +46,6 @@ export interface RssItem {
 export const RSS_FEEDS: RssFeedConfig[] = [
   // 관심도 보강 전용. 키워드 생성·사건 근거·공개 출처에는 사용하지 않는다.
   { url: "https://fiv.co.kr/feed.xml", title: "5분 AI 뉴스", tier: "P2_RAW", lang: "ko", keywordBoostSource: "fiv" },
-  { url: "https://www.promppy.com/rss.xml", title: "promppy", tier: "P2_RAW", lang: "ko", keywordBoostSource: "promppy" },
   // ── P0_CURATED: 공식 블로그 + 고품질 큐레이션 ─────────────────────────────
   { url: "https://openai.com/blog/rss.xml", title: "OpenAI Blog", tier: "P0_CURATED", lang: "en" },
   // Anthropic 공식 RSS는 2026 들어 제거됨. 직접적 대체 없음.
@@ -64,7 +66,6 @@ export const RSS_FEEDS: RssFeedConfig[] = [
   // Vercel Changelog 자체 RSS 폐지 → vercel.com/atom (Vercel Blog) 단일 채널로 흡수
   // 한국 기술 블로그 (audit-A#L259-265)
   { url: "https://toss.tech/rss.xml", title: "토스 기술 블로그", tier: "P0_CURATED", lang: "ko" },
-  { url: "https://news.hada.io/rss/blog", title: "GeekNews Blog", tier: "P0_CURATED", lang: "ko" },
   // 우아한형제들 RSS는 2026 들어 Cloudflare WAF가 모든 자동화 클라이언트를 403으로 차단.
   // (Node native fetch / curl 동등 헤더 모두 막힘) — 안정적 우회 수단 없어 제거.
   // { url: "https://techblog.woowahan.com/feed/", title: "우아한형제들 기술블로그", tier: "P0_CURATED", lang: "ko" },
@@ -78,22 +79,26 @@ export const RSS_FEEDS: RssFeedConfig[] = [
 
   // ── P1_CONTEXT: AI 뉴스/분석/체인지로그 ───────────────────────────────────
   { url: "https://techcrunch.com/category/artificial-intelligence/feed/", title: "TechCrunch AI", tier: "P1_CONTEXT", lang: "en" },
-  { url: "https://venturebeat.com/category/ai/feed/", title: "VentureBeat AI", tier: "P1_CONTEXT", lang: "en" },
   { url: "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml", title: "The Verge AI", tier: "P1_CONTEXT", lang: "en" },
   { url: "https://arstechnica.com/ai/feed/", title: "Ars Technica AI", tier: "P1_CONTEXT", lang: "en" },
   { url: "https://tensorfeed.ai/feed.xml", title: "TensorFeed", tier: "P1_CONTEXT", lang: "en" },
   { url: "https://simonwillison.net/atom/everything/", title: "Simon Willison", tier: "P1_CONTEXT", lang: "en" },
   { url: "https://www.latent.space/feed", title: "Latent Space", tier: "P1_CONTEXT", lang: "en" },
-  { url: "https://www.semianalysis.com/feed", title: "SemiAnalysis", tier: "P1_CONTEXT", lang: "en" },
+  { url: "https://newsletter.semianalysis.com/feed", title: "SemiAnalysis", tier: "P1_CONTEXT", lang: "en" },
   { url: "https://lastweekin.ai/feed", title: "Last Week in AI", tier: "P1_CONTEXT", lang: "en" },
   { url: "https://www.interconnects.ai/feed", title: "Interconnects", tier: "P1_CONTEXT", lang: "en" },
   { url: "https://developer.nvidia.com/blog/feed", title: "NVIDIA Technical Blog", tier: "P1_CONTEXT", lang: "en" },
   { url: "https://news.hada.io/rss/news", title: "GeekNews", tier: "P1_CONTEXT", lang: "ko" },
   // P0 → P1 강등 (audit-A#L289-290): 발행 빈도 낮음 / 바이브코딩 직결성 약함
   { url: "https://research.google/blog/rss/", title: "Google Research Blog", tier: "P1_CONTEXT", lang: "en" },
+  // 2026-10-25 경쟁 서비스 출처 감사: 공식 연구 발표와 전문 매체를 별도 수집한다.
+  { url: "https://deepmind.google/blog/rss.xml", title: "Google DeepMind Blog", tier: "P1_CONTEXT", lang: "en" },
+  { url: "https://the-decoder.com/feed/", title: "The Decoder", tier: "P1_CONTEXT", lang: "en" },
   { url: "https://www.technologyreview.com/feed/", title: "MIT Technology Review", tier: "P1_CONTEXT", lang: "en" },
   // 오픈소스/프레임워크 체인지로그
-  { url: "https://changelog.langchain.com/feed", title: "LangChain Changelog", tier: "P1_CONTEXT", lang: "en" },
+  { url: "https://www.langchain.com/blog/rss.xml", title: "LangChain Blog", tier: "P1_CONTEXT", lang: "en" },
+  { url: "https://cursor.com/changelog/rss.xml", title: "Cursor Changelog", tier: "P1_CONTEXT", lang: "en" },
+  { url: "https://github.blog/changelog/feed/", title: "GitHub Changelog", tier: "P1_CONTEXT", lang: "en" },
   { url: "https://github.com/crewAIInc/crewAI/releases.atom", title: "CrewAI Releases", tier: "P1_CONTEXT", lang: "en" },
   // 개발자 도구 전문 매체
   { url: "https://lobste.rs/rss", title: "Lobsters", tier: "P1_CONTEXT", lang: "en" },
@@ -110,11 +115,10 @@ export const RSS_FEEDS: RssFeedConfig[] = [
   { url: "https://sebastianraschka.com/rss_feed.xml", title: "Sebastian Raschka", tier: "P1_CONTEXT", lang: "en" },
   // 개발자 업계 분석
   { url: "https://newsletter.pragmaticengineer.com/feed", title: "The Pragmatic Engineer", tier: "P1_CONTEXT", lang: "en" },
-  // AI 코딩/에이전트 블로그
-  { url: "https://baoyu.io/feed.xml", title: "宝玉", tier: "P1_CONTEXT", lang: "en" },
 
   // ── P2_RAW: 한국어 AI 뉴스 ────────────────────────────────────────────────
-  // AI타임스: 2026-04-09 기준 RSS 404 → 제거
+  // 2026-10-25 HTTP/XML/발행일 재검증 완료. 과거 404에 따른 제거를 해제한다.
+  { url: "https://www.aitimes.com/rss/allArticle.xml", title: "AI타임스", tier: "P2_RAW", lang: "ko", assumedTimezoneOffset: "+09:00" },
   // 전자신문 AI: 2026-04-09 기준 WAF 차단 → 제거
   { url: "https://feeds.feedburner.com/zdkorea", title: "ZDNet Korea", tier: "P2_RAW", lang: "ko" },
 
@@ -122,10 +126,10 @@ export const RSS_FEEDS: RssFeedConfig[] = [
   { url: "https://dev.to/feed/tag/ai", title: "Dev.to AI", tier: "COMMUNITY", lang: "en" },
   { url: "https://dev.to/feed/tag/vibecoding", title: "Dev.to Vibe Coding", tier: "COMMUNITY", lang: "en" },
   { url: "https://towardsai.net/feed", title: "Towards AI", tier: "COMMUNITY", lang: "en" },
-  // 제거 (audit-A#L283): HackerNews AI (hnrss) — `hn_source.ts` Algolia 경로와 100% 중복
-  // 추가 (audit-A#L199-200): Show HN / GitHub Trending RSS
-  { url: "https://hnrss.org/show?points=30&count=20", title: "Show HN (AI/Dev)", tier: "COMMUNITY", lang: "en" },
-  { url: "https://mshibanami.github.io/GitHubTrendingRSS/daily/all.xml", title: "GitHub Trending", tier: "COMMUNITY", lang: "en" },
+  // Hacker News 글은 Show HN까지 모두 hn_source.ts가 공식 검색 API로 가져온다.
+  // 제거 (2026-12-25): promppy(피드 폐지 410), VentureBeat AI(요청 차단 429),
+  // GeekNews Blog(4월 이후 중단), 宝玉(중국어 개인 블로그, 두 달째 새 글 없음),
+  // GitHub Trending(글마다 날짜가 없어 한 건도 쓰지 못함)
 ];
 
 // ─── Parser ───────────────────────────────────────────────────────────────────
@@ -153,6 +157,27 @@ export function extractDomain(url: string): string {
   }
 }
 
+/**
+ * AI타임스는 KST 시각을 `2026-10-25 17:37:08`처럼 offset 없이 발행한다.
+ * 해당 소스의 숫자형 날짜만 보정해 호스트 TZ에 따른 9시간 오차를 막는다.
+ * 명시적 offset/RFC 날짜와 다른 소스의 기존 해석은 그대로 유지한다.
+ */
+export function parseRssPublishedAt(
+  raw: string | undefined,
+  config: Pick<RssFeedConfig, "assumedTimezoneOffset">
+): Date | null {
+  const value = raw?.trim();
+  if (!value) return null;
+
+  const isNaiveNumericTimestamp =
+    /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?$/.test(value);
+  const dateText = config.assumedTimezoneOffset && isNaiveNumericTimestamp
+    ? `${value.replace(" ", "T")}${config.assumedTimezoneOffset}`
+    : value;
+  const parsed = new Date(dateText);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
 // rss-parser의 parseURL 내부 fetch는 우리가 지정한 headers를 일부 호스트에서
 // 무시한다(우아한형제들 403, 네이버 D2 406). 직접 fetch + parseString으로 우회.
 const FETCH_HEADERS: Record<string, string> = {
@@ -177,84 +202,61 @@ function sanitizeXml(xml: string): string {
   return fixed.replace(/__CDATA_(\d+)__/g, (_, i) => placeholders[Number(i)]);
 }
 
-async function fetchFeed(config: RssFeedConfig, cutoff: Date): Promise<RssItem[]> {
+/** 이보다 오래 새 글이 없는 피드는 멈춘 것으로 보고 로그에 남긴다. */
+const STALE_FEED_DAYS = 60;
+
+async function parseFeed(xml: string) {
   try {
-    let xml: string;
-    try {
-      const result = await safeFetchBytes(config.url, {
-        headers: FETCH_HEADERS, timeoutMs: 8000, maxBytes: 2 * 1024 * 1024,
-      });
-      xml = result.bytes.toString("utf8");
-    } catch (fetchErr) {
-      console.warn(
-        `[RSS] HTTP fetch failed for ${config.title}: ${(fetchErr as Error).message}`
-      );
-      return [];
-    }
-
-    let feed;
-    try {
-      feed = await parser.parseString(xml);
-    } catch (parseErr) {
-      // 1차 sanitize 후 재시도
-      try {
-        feed = await parser.parseString(sanitizeXml(xml));
-      } catch {
-        console.warn(
-          `[RSS] Parse failed for ${config.title}: ${(parseErr as Error).message}`
-        );
-        return [];
-      }
-    }
-
-    return feed.items
-      .filter((item) => {
-        // pubDate(RSS) 또는 isoDate(Atom) 둘 다 시도
-        const dateStr = item.pubDate ?? item.isoDate;
-        const pubDate = dateStr ? new Date(dateStr) : null;
-        return pubDate && pubDate > cutoff && item.title && item.link;
-      })
-      .map((item) => {
-        const dateStr = item.pubDate ?? item.isoDate;
-        return {
-          title: (item.title ?? "").trim(),
-          link: item.link ?? "",
-          publishedAt: new Date(dateStr!),
-        summary: config.keywordBoostSource ? "" : (item.contentSnippet ?? item.content ?? item.summary ?? "").slice(0, 500),
-        ...(config.keywordBoostSource ? { keywordBoostSource: config.keywordBoostSource } : {}),
-          sourceDomain: extractDomain(item.link ?? config.url),
-          feedTitle: config.title,
-          tier: config.tier,
-          lang: config.lang ?? "en",
-        };
-      });
-  } catch (err) {
-    console.warn(`[RSS] Failed to fetch ${config.title}: ${(err as Error).message}`);
-    return [];
+    return await parser.parseString(xml);
+  } catch (error) {
+    // 1차 sanitize 후 재시도
+    return parser.parseString(sanitizeXml(xml)).catch(() => {
+      throw new Error(`parse failed: ${(error as Error).message}`);
+    });
   }
+}
+
+async function fetchFeed(config: RssFeedConfig, cutoff: Date): Promise<RssItem[]> {
+  const { bytes } = await safeFetchBytes(config.url, {
+    headers: FETCH_HEADERS, timeoutMs: 8000, maxBytes: 5 * 1024 * 1024,
+  });
+  const feed = await parseFeed(bytes.toString("utf8"));
+
+  // raw pubDate를 먼저 사용해야 rss-parser가 호스트 TZ로 만든 isoDate를 보정하지 않는다.
+  const dated = feed.items.flatMap((item) => {
+    const publishedAt = parseRssPublishedAt(item.pubDate ?? item.isoDate, config);
+    return publishedAt ? [{ item, publishedAt }] : [];
+  });
+  if (dated.length === 0) {
+    throw new Error(feed.items.length === 0 ? "feed has no posts" : "posts have no dates");
+  }
+  const newest = Math.max(...dated.map(({ publishedAt }) => publishedAt.getTime()));
+  if (Date.now() - newest > STALE_FEED_DAYS * 86_400_000) {
+    throw new Error(`no new post since ${new Date(newest).toISOString().slice(0, 10)}`);
+  }
+
+  return dated.flatMap(({ item, publishedAt }) => {
+    if (publishedAt <= cutoff || !item.title || !item.link) return [];
+    return [{
+      title: item.title.trim(),
+      link: item.link,
+      publishedAt,
+      summary: config.keywordBoostSource ? "" : (item.contentSnippet ?? item.content ?? item.summary ?? "").slice(0, 500),
+      ...(config.keywordBoostSource ? { keywordBoostSource: config.keywordBoostSource } : {}),
+      sourceDomain: extractDomain(item.link),
+      feedTitle: config.title,
+      tier: config.tier,
+      lang: config.lang ?? "en",
+    }];
+  });
 }
 
 export async function collectRssItems(
   windowHours = 72,
   feeds: RssFeedConfig[] = RSS_FEEDS
-): Promise<RssItem[]> {
+): Promise<SourceReport> {
   const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000);
-  const results = await Promise.allSettled(feeds.map((feed) => fetchFeed(feed, cutoff)));
-
-  const all: RssItem[] = [];
-  for (let i = 0; i < results.length; i++) {
-    const r = results[i];
-    if (r.status === "fulfilled") {
-      console.log(`[RSS] ${feeds[i].title}: ${r.value.length} items`);
-      all.push(...r.value);
-    }
-  }
-
-  // URL 기준 중복 제거
-  const seen = new Set<string>();
-  return all.filter((item) => {
-    if (seen.has(item.link)) return false;
-    seen.add(item.link);
-    return true;
-  });
+  return collectParts(
+    feeds.map((feed) => ({ name: feed.title, collect: () => fetchFeed(feed, cutoff) }))
+  );
 }

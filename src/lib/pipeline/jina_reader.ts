@@ -1,6 +1,7 @@
 import { readLimitedBody, publicHttpUrl } from "../safe-fetch";
 import type { TavilySource } from "./tavily";
 import { recordDiagnostic, diagnosticFailure } from "./diagnostics";
+import { fetchArticleText } from "./article_text";
 
 // ─── Env helpers ──────────────────────────────────────────────────────────────
 
@@ -25,8 +26,10 @@ const JINA_FULLTEXT_MAX_CHARS = parsePositiveIntEnv(
 );
 
 // 렌더링이 잘 안 되거나 전문 추출 가치가 낮은 URL/도메인 패턴 (스니펫 폴백이 더 나음)
-const SKIP_URL_RE = /\.pdf(?:$|\?)/i;
-const SKIP_DOMAIN_RE = /(?:^|\.)(?:youtube\.com|youtu\.be|x\.com|twitter\.com)$/i;
+// `#:~:text=`은 긴 변경 기록 문서의 한 문장을 가리킨다. 통째로 읽으면 다른 소식이 섞인다.
+const SKIP_URL_RE = /\.pdf(?:$|\?)|#:~:text=/i;
+const SKIP_DOMAIN_RE =
+  /(?:^|\.)(?:youtube\.com|youtu\.be|x\.com|twitter\.com|threads\.net|bsky\.app|reddit\.com|producthunt\.com)$/i;
 
 function shouldSkipSource(source: { url: string; domain: string }): boolean {
   return SKIP_URL_RE.test(source.url) || SKIP_DOMAIN_RE.test(source.domain);
@@ -98,13 +101,37 @@ export async function fetchFullText(url: string): Promise<string | null> {
 
 // ─── 상위 소스 전문 배치 수집 ────────────────────────────────────────────────────
 
+/** 막힌 사이트가 섞여 있어도 필요한 수를 채우도록 몇 개 더 읽어 본다. */
+const SPARE_CANDIDATES = 2;
+
 /**
- * 상위 소스(relevance 순 정렬 가정) 중 앞에서 maxCount개에 대해 Jina Reader로 전문을 가져온다.
- * PDF/유튜브/X(트위터) 등 렌더링 품질이 낮은 URL은 건너뛴다.
+ * 상위 소스의 본문을 maxCount개까지 가져온다. 요금이 없는 직접 읽기를 먼저 하고,
+ * 하나도 읽지 못했을 때만 Jina Reader(유료 잔액 사용)를 부른다.
  */
 export async function fetchTopSourceFullTexts(
-  sources: TavilySource[],
-  maxCount = 2
+  sources: readonly Pick<TavilySource, "url" | "domain">[],
+  maxCount = 2,
+  readArticle: typeof fetchArticleText = fetchArticleText
+): Promise<Array<{ url: string; domain: string; text: string }>> {
+  const readable = sources.filter((source) => !shouldSkipSource(source)).slice(0, maxCount + SPARE_CANDIDATES);
+  const direct = await Promise.all(
+    readable.map(async ({ url, domain }) => ({
+      url,
+      domain,
+      text: await readArticle(url, JINA_FULLTEXT_MAX_CHARS),
+    }))
+  );
+  const found = direct.filter((entry): entry is typeof entry & { text: string } => entry.text !== null);
+  recordDiagnostic("article_text", found.length > 0 ? "ok" : readable.length > 0 ? "empty" : "skipped", {
+    requestCount: readable.length, outputCount: found.length,
+  });
+  if (found.length > 0) return found.slice(0, maxCount);
+  return fetchFullTextsViaJina(sources, maxCount);
+}
+
+async function fetchFullTextsViaJina(
+  sources: readonly Pick<TavilySource, "url" | "domain">[],
+  maxCount: number
 ): Promise<Array<{ url: string; domain: string; text: string }>> {
   if (process.env.JINA_READER_ENABLED === "false") {
     recordDiagnostic("fulltext_selection", "disabled");

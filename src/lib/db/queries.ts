@@ -1,4 +1,5 @@
 import { snapshotPublicationEnabled, snapshotPublicationReadsEnabled } from "@/lib/deferred-rollout";
+import { knownPublicationTime } from "@/lib/pipeline/source_publication_time";
 import { sql } from "./client";
 import {
   buildExtendedManualKeywordWindow,
@@ -17,7 +18,7 @@ import type {
   YouTubeVideoType,
 } from "@/lib/youtube-video-type";
 import type { PipelineMode } from "@/lib/pipeline/mode";
-import { buildAliasLookupKeys } from "@/lib/pipeline/keyword_identity";
+import { buildAliasLookupKeys, type KeywordNameRecord } from "@/lib/pipeline/keyword_identity";
 import { loadKeywordSparklines, type KeywordDailyCount } from "./keyword-sparkline";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -57,6 +58,8 @@ export interface Keyword {
   top_source_url: string | null;
   top_source_domain: string | null;
   top_source_image_url: string | null;
+  /** 순위 밖에 묶어 보여줄 소식의 종류. 순위가 있는 소식은 비어 있다. */
+  group_key?: string | null;
   created_at: string;
 }
 
@@ -917,26 +920,16 @@ export async function upsertSourceIngestionState(state: {
   `;
 }
 
-export async function findCachedKeyword(
-  keywordId: string,
-  recentSnapshotIds: string[],
-): Promise<{ keyword: Keyword; sources: Source[] } | null> {
-  if (recentSnapshotIds.length === 0) return null;
-
-  const rows = (await sql`
-    SELECT k.* FROM keywords k
-    WHERE k.keyword_id = ${keywordId}
-      AND k.snapshot_id = ANY(${recentSnapshotIds})
-    ORDER BY k.created_at DESC
-    LIMIT 1
+/** 최근 회차에서 요약이 있는 소식. 같은 소식의 요약과 출처를 다시 쓸 때 찾아본다. */
+export async function getSummarizedKeywords(
+  snapshotIds: readonly string[],
+): Promise<Keyword[]> {
+  if (snapshotIds.length === 0) return [];
+  return (await sql`
+    SELECT * FROM keywords
+    WHERE snapshot_id = ANY(${[...snapshotIds]}) AND summary_short <> ''
+    ORDER BY created_at DESC
   `) as Keyword[];
-
-  if (!rows[0]) return null;
-
-  const sources = await getSourcesByKeyword(rows[0].snapshot_id, keywordId);
-  if (sources.length === 0) return null;
-
-  return { keyword: rows[0], sources };
 }
 
 export async function getSnapshotById(
@@ -1138,6 +1131,18 @@ export async function insertKeyword(
   `;
 }
 
+export async function setKeywordGroup(
+  snapshotId: string,
+  keywordIds: string[],
+  groupKey: string,
+): Promise<void> {
+  if (keywordIds.length === 0) return;
+  await sql`
+    UPDATE keywords SET group_key = ${groupKey}
+    WHERE snapshot_id = ${snapshotId} AND keyword_id = ANY(${keywordIds})
+  `;
+}
+
 function detectAliasLang(alias: string): "ko" | "en" {
   if (/[\uAC00-\uD7AF\u3130-\u318F\u1100-\u11FF]/.test(alias)) return "ko";
   return "en";
@@ -1175,52 +1180,16 @@ export async function upsertKeywordAliases(
   );
 }
 
-/**
- * Looks up existing canonical_keyword_id for any of today's alias-lookup keys.
- * Used pre-ranking (snapshot.ts) so recurring keywords keep the same keywordId
- * across days even when the LLM's surface-text extraction varies slightly.
- * When an alias key was historically attached to more than one canonical id,
- * the most recently created mapping wins (deterministic, no crash).
- */
-export async function getCanonicalKeywordIdsByAliases(
-  aliasKeys: string[],
-): Promise<Map<string, string>> {
-  if (aliasKeys.length === 0) return new Map();
-
-  const rows = (await sql`
-    SELECT DISTINCT ON (alias) alias, canonical_keyword_id
-    FROM keyword_aliases
-    WHERE alias = ANY(${aliasKeys})
-    ORDER BY alias, created_at DESC
-  `) as { alias: string; canonical_keyword_id: string }[];
-
-  const map = new Map<string, string>();
-  for (const row of rows) {
-    map.set(row.alias, row.canonical_keyword_id);
-  }
-  return map;
-}
-
-export async function getPreviousRanks(
-  snapshotId: string,
-  keywordIds: string[],
-): Promise<Map<string, number>> {
-  if (keywordIds.length === 0) return new Map();
-
-  const rows = (await sql`
-    SELECT k.keyword_id, k.rank
-    FROM keywords k
-    WHERE k.keyword_id = ANY(${keywordIds})
-      AND k.snapshot_id = ${snapshotId}
-  `) as { keyword_id: string; rank: number }[];
-
-  const map = new Map<string, number>();
-  for (const row of rows) {
-    if (!map.has(row.keyword_id)) {
-      map.set(row.keyword_id, row.rank);
-    }
-  }
-  return map;
+/** 최근 회차에 쓰인 이름과 이름표. 오늘 키워드를 지난 회차의 같은 소식과 잇는 데 쓴다. */
+export async function getRecentKeywordNames(
+  days: number,
+): Promise<KeywordNameRecord[]> {
+  return (await sql`
+    SELECT keyword_id, keyword, MAX(created_at) AS last_seen_at
+    FROM keywords
+    WHERE created_at >= NOW() - make_interval(days => ${days}::int)
+    GROUP BY keyword_id, keyword
+  `) as KeywordNameRecord[];
 }
 
 /** 최근 N개 스냅샷에서 각 keywordId의 rank를 조회 (cross-snapshot trending용) */
@@ -1253,11 +1222,15 @@ export async function getRankHistory(
 
 // ─── Source queries ───────────────────────────────────────────────────────────
 
+export function normalizeStoredSourceDate(source: Source): Source {
+  return { ...source, published_at_utc: knownPublicationTime(source.published_at_utc, source.created_at) };
+}
+
 export async function getSourcesByKeyword(
   snapshotId: string,
   keywordId: string,
 ): Promise<Source[]> {
-  return (await sql`
+  const rows = (await sql`
     SELECT * FROM sources
     WHERE snapshot_id = ${snapshotId} AND keyword_id = ${keywordId}
     ORDER BY
@@ -1273,6 +1246,7 @@ export async function getSourcesByKeyword(
       END,
       id ASC
   `) as Source[];
+  return rows.map(normalizeStoredSourceDate);
 }
 
 export async function insertSource(
@@ -1283,7 +1257,7 @@ export async function insertSource(
     VALUES (
       ${source.snapshot_id}, ${source.keyword_id}, ${source.type},
       ${source.title}, ${source.url}, ${source.domain},
-      ${source.published_at_utc}, ${source.snippet}, ${source.image_url},
+      ${knownPublicationTime(source.published_at_utc)}, ${source.snippet}, ${source.image_url},
       ${source.title_ko ?? null}, ${source.title_en ?? null}, ${source.provider ?? null}
     )
     ON CONFLICT (snapshot_id, keyword_id, type, url)

@@ -16,8 +16,11 @@ import {
   getKeywordSparklines,
   type Keyword,
   type Source,
+  normalizeStoredSourceDate,
 } from "@/lib/db/queries";
+import { splitTrendGroups } from "@/lib/api/trend_groups";
 import { filterActiveSnapshotKeywords } from "@/lib/manual-keywords";
+import { isOfficialSource } from "@/lib/pipeline/official_sites";
 import {
   normalizePrimaryType,
   classifySourceCategory,
@@ -102,8 +105,8 @@ function detail(
     )
     .sort(
       (a, b) =>
-        Date.parse(b.published_at_utc || "") -
-        Date.parse(a.published_at_utc || ""),
+        (Date.parse(b.published_at_utc || "") || 0) -
+        (Date.parse(a.published_at_utc || "") || 0),
     )) {
     const type = classifySourceCategory(s);
     const group = groups.get(type) ?? [];
@@ -114,6 +117,7 @@ function detail(
       publishedAt: s.published_at_utc,
       snippet: s.snippet ?? "",
       imageUrl: s.image_url,
+      isOfficial: isOfficialSource(s.url, kw),
     });
     groups.set(type, group);
   }
@@ -136,7 +140,7 @@ function detail(
     bullets,
     sources: Array.from(groups, ([type, items]) => ({ type, items })),
     deeplinks: item.deeplinks,
-    rank: kw.rank,
+    rank: kw.group_key ? 0 : kw.rank,
     deltaRank: kw.delta_rank,
     sparkline,
     notice:
@@ -207,8 +211,12 @@ export async function publishContentBundles() {
       listPromoContents(true),
       getPromoMaxUpdatedAt(),
     ]);
-    const top = selectTopTrendDisplayKeywords(
+    const { ranked, groups } = splitTrendGroups(
       filterActiveSnapshotKeywords(topRows, manualIds),
+      10,
+    );
+    const top = selectTopTrendDisplayKeywords(
+      ranked,
       10,
       isTop20LightweightGuardEnabled(),
     );
@@ -217,15 +225,20 @@ export async function publishContentBundles() {
       0,
       50,
     );
-    const seen = new Set(top.map((k) => k.keyword_id));
+    // 묶음을 펼쳤을 때도 바로 읽도록 상세를 함께 싣는다. 앱이 받는 상한은 20개다.
+    const shown = [...top, ...groups.flatMap((group) => group.items)].slice(0, 20);
+    const seen = new Set(shown.map((k) => k.keyword_id));
     const detailed = [
-      ...top,
-      ...burning.filter((k) => !seen.has(k.keyword_id)).slice(0, 10),
+      ...shown,
+      ...burning
+        .filter((k) => !seen.has(k.keyword_id))
+        .slice(0, Math.min(10, 20 - shown.length)),
     ];
     // 상세 소스도 한 번에 가져온다. self-HTTP/detail별 DB waterfall 없음.
     const snapshotIds = [...new Set(detailed.map((k) => k.snapshot_id))];
-    const sources =
+    const sourceRows =
       (await sql`SELECT * FROM sources WHERE snapshot_id=ANY(${snapshotIds}::text[]) AND keyword_id=ANY(${detailed.map((k) => k.keyword_id)}::text[])`) as Source[];
+    const sources = sourceRows.map(normalizeStoredSourceDate);
     const sparklines = await getKeywordSparklines(
       detailed.map((k) => k.keyword_id),
     );
@@ -287,7 +300,7 @@ export async function publishContentBundles() {
       const old = await previous(lang);
       const base = {
         mode: snapshot.pipeline_mode,
-        freshness: buildFreshness(snapshot.updated_at_utc),
+        freshness: buildFreshness(snapshot.updated_at_utc, snapshot.next_update_at_utc),
         snapshotId: snapshot.snapshot_id,
         updatedAt: snapshot.updated_at_utc,
       };
@@ -297,6 +310,10 @@ export async function publishContentBundles() {
             ...base,
             nextUpdateAt: snapshot.next_update_at_utc,
             items: top.map((k) => trendItem(k, lang)),
+            groups: groups.map(({ groupKey, items }) => ({
+              groupKey,
+              items: items.map((k) => trendItem(k, lang)),
+            })),
           },
           snapshot.updated_at_utc,
         ),

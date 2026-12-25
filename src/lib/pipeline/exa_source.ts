@@ -1,4 +1,4 @@
-// Exa Search API 연동 — Tavily 검색 실패/빈 결과 시 폴백으로 사용한다.
+// Exa Search API 연동 — Tavily 호출이 실패했거나 이번 달 한도를 다 썼을 때만 쓴다.
 import { recordDiagnostic, diagnosticFailure } from "./diagnostics";
 
 export interface ExaResult {
@@ -19,6 +19,9 @@ interface ExaApiResponse {
   results?: ExaApiResultItem[];
 }
 
+// 결과 10건까지가 기본 요금이다. 그 위로는 한 건마다 요금이 붙는다.
+const EXA_MAX_RESULTS = 10;
+
 /**
  * EXA_API_KEY가 설정되어 있을 때만 Exa 폴백을 활성화한다.
  */
@@ -34,12 +37,14 @@ function resolveStartPublishedDate(timeRange: "day" | "week" | "month"): string 
 
 /**
  * Exa Search API로 검색한다. 실패(비-2xx, 예외) 시 항상 빈 배열을 반환하며 절대 throw하지 않는다.
- * 참고: Exa는 Tavily와 달리 site: 연산자를 엄격히 지원하지 않지만, 쿼리에 그대로 포함해도
- * soft signal로 동작하므로 별도 가공 없이 그대로 전달한다.
  */
 export async function exaSearch(
   query: string,
-  options: { maxResults: number; timeRange: "day" | "week" | "month" }
+  options: {
+    maxResults: number;
+    timeRange: "day" | "week" | "month";
+    includeDomains?: readonly string[];
+  }
 ): Promise<ExaResult[]> {
   const apiKey = process.env.EXA_API_KEY;
   if (!apiKey) {
@@ -57,7 +62,8 @@ export async function exaSearch(
       },
       body: JSON.stringify({
         query,
-        numResults: options.maxResults,
+        numResults: Math.min(options.maxResults, EXA_MAX_RESULTS),
+        ...(options.includeDomains ? { includeDomains: options.includeDomains } : {}),
         type: "auto",
         contents: {
           text: { maxCharacters: 1500 },

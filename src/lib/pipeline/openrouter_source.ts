@@ -60,20 +60,15 @@ export function mapOpenRouterModels(
 export async function collectOpenRouterItems(
   windowHours = 72
 ): Promise<RssItem[]> {
-  try {
-    const res = await fetch(OPENROUTER_MODELS_URL, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = (await res.json()) as { data?: OpenRouterModel[] };
+  const res = await fetch(OPENROUTER_MODELS_URL, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = (await res.json()) as { data?: OpenRouterModel[] };
 
-    const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000);
-    const items = mapOpenRouterModels(data.data ?? [], cutoff);
-    console.log(`[openrouter_source] ${items.length} new model(s)`);
-    return items;
-  } catch (err) {
-    console.warn("[openrouter_source] Failed:", (err as Error).message);
-    return [];
-  }
+  const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000);
+  const items = mapOpenRouterModels(data.data ?? [], cutoff);
+  console.log(`[openrouter_source] ${items.length} new model(s)`);
+  return items;
 }

@@ -1,6 +1,8 @@
+import { knownPublicationTime } from "./source_publication_time";
 import type { TavilySource } from "@/lib/pipeline/tavily";
 import { classifySourceCategory } from "@/lib/pipeline/source_category";
 import { isAllowedEvidence } from "./keyword_boost_policy";
+import { buildEvidenceNames, classifyEvidence, prepareArticle } from "./evidence_match";
 import {
   evaluateSourceQuality,
   SOURCE_RELEVANCE_THRESHOLD,
@@ -29,11 +31,23 @@ const KOREAN_SOURCE_DOMAINS = new Set([
   "brunch.co.kr",
 ]);
 
+/**
+ * @param aliases 순위에 오른 키워드의 다른 표기. 넘기면 제목이나 요약에 그 이름이 있는 글만 남긴다.
+ *   사용자가 직접 친 검색어는 이름이 아닐 수 있으므로 넘기지 않는다.
+ */
 export function filterRelevantSources(
   sources: readonly TavilySource[],
-  keyword: string
+  keyword: string,
+  aliases?: readonly string[]
 ): TavilySource[] {
   sources = sources.filter(isAllowedEvidence);
+  if (aliases) {
+    const names = buildEvidenceNames(keyword, aliases);
+    return sources.filter(
+      (source) =>
+        classifyEvidence(names, prepareArticle({ title: source.title, summary: source.snippet })) !== "none"
+    );
+  }
   if (tokenize(keyword).length <= 1) {
     return [...sources];
   }
@@ -51,6 +65,7 @@ export function filterRelevantSources(
   );
 }
 
+const OTHER_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Cyrillic}\p{Script=Arabic}]/u;
 const RECENT_SOURCE_WINDOW_MS = 72 * 60 * 60 * 1000;
 
 export function scoreSourcePriority(source: TavilySource, keyword: string): number {
@@ -78,15 +93,18 @@ export function scoreSourcePriority(source: TavilySource, keyword: string): numb
   if (isWithinRecentWindow(source.publishedAt)) {
     priorityScore += 0.3;
   }
+  // 한 번에 20건씩 받으면 읽을 수 없는 언어의 글이 섞여 온다. 한국어·영문 글을 먼저 보여 준다.
+  if (OTHER_SCRIPT_RE.test(source.title) && !hasKoreanText(source.title)) {
+    priorityScore -= 0.8;
+  }
 
   return priorityScore;
 }
 
 function isWithinRecentWindow(publishedAt: string | null | undefined): boolean {
-  if (!publishedAt) return false;
-  const timestamp = Date.parse(publishedAt);
-  if (Number.isNaN(timestamp)) return false;
-  return Date.now() - timestamp <= RECENT_SOURCE_WINDOW_MS;
+  const now = Date.now();
+  const time = knownPublicationTime(publishedAt ?? null, now);
+  return time !== null && now - Date.parse(time) <= RECENT_SOURCE_WINDOW_MS;
 }
 
 export function isKoreanPreferredSource(

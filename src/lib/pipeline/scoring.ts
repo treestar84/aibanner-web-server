@@ -160,7 +160,16 @@ export function calculateScore(
   };
   const weights = profile.weights;
   const now = (options?.now ?? new Date()).getTime();
-  const ageMs = now - keyword.candidates.latestAt.getTime();
+  let latest = keyword.candidates.latestAt.getTime();
+  if (!(latest <= now)) {
+    // A future/invalid timestamp must not displace an older, dated matching article.
+    latest = -Infinity;
+    for (const index of keyword.candidates.matchedItems) {
+      const time = options?.sourceItems?.[index]?.publishedAt.getTime();
+      if (time !== undefined && time <= now && time > latest) latest = time;
+    }
+  }
+  const ageMs = now - latest;
   const ageHours = ageMs / (1000 * 60 * 60);
   const safeHalfLife = Math.max(1, profile.recencyHalfLifeHours);
 

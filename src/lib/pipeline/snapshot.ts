@@ -1,16 +1,22 @@
 import { snapshotPublicationEnabled } from "@/lib/deferred-rollout";
 import { collectRssItems } from "./rss";
 import { collectHnItems } from "./hn_source";
-import { collectGdeltItems } from "./gdelt_source";
 import { collectGithubItems } from "./github_source";
-import { collectGithubMdItems } from "./github_md_source";
 import { collectYoutubeItems } from "./youtube_source";
 import { collectGithubReleaseItems } from "./github_releases_source";
-import { collectChangelogItems } from "./changelog_source";
 import { collectProductHuntTopItems } from "./product_hunt_top_source";
 import { collectRedditItems } from "./reddit_source";
+import { collectProviderChangelogItems } from "./provider_changelogs_source";
+import {
+  canAdvanceWindow,
+  describeError,
+  formatProblems,
+  SourceDisabledError,
+  statusOf,
+  type SourceReport,
+  type SourceStatus,
+} from "./source_report";
 import { collectTechmemeItems } from "./techmeme_source";
-import { collectGoogleAlertsItems } from "./google_alerts_source";
 import { collectOpenRouterItems } from "./openrouter_source";
 import { collectHuggingFaceItems } from "./huggingface_source";
 import { collectVendorAnnouncementItems } from "./vendor_announcements_source";
@@ -18,15 +24,34 @@ import { collectBlueskyItems } from "./bluesky_source";
 import { collectKoraiaItems } from "./koraia_source";
 import { isAllowedEvidence } from "./keyword_boost_policy";
 import type { RssItem } from "./rss";
-import { normalizeKeywords } from "./keywords";
-import { collectAliasLookupKeys, resolveCanonicalKeywordIds } from "./keyword_identity";
+import { normalizeKeywords, type NormalizedKeyword } from "./keywords";
+import { buildCanonicalIdIndex, resolveCanonicalKeywordIds } from "./keyword_identity";
+import { compareTopicNames, parseTopicIdentity } from "./topic_identity";
+import { buildSeriesHistory, indexRanksByTopic } from "./topic_history";
+import {
+  indexReusableTopics,
+  isPlaceholderSummary,
+  selectRefreshes,
+  type ReusableTopic,
+} from "./summary_reuse";
+import {
+  allocateSearches,
+  calculateRunCredits,
+  fetchRemainingCredits,
+  measureRunsPerDay,
+  NO_SEARCH,
+  type SearchPlan,
+} from "./search_budget";
 import { rankKeywords } from "./scoring";
 import type { ScoringProfile } from "./scoring";
 import type { PipelineMode } from "./mode";
-import { collectSources } from "./tavily";
-import { buildEventContext } from "./event_context";
+import { collectSources, mergeOriginSources, type TavilySource } from "./tavily";
+import { buildEventContext, normalizeUrlKey, type EventContext } from "./event_context";
+import { buildEvidenceNames, classifyEvidence, prepareArticle, sharesSpecificWord } from "./evidence_match";
+import { isExaEnabled } from "./exa_source";
 import { withPipelineDiagnostics, withKeywordDiagnostics, setDiagnosticSnapshot, recordDiagnostic, observeSources, diagnosticFailure } from "./diagnostics";
-import { generateSummaries, batchTranslateTitles, classifyKeywordType, naturalizeKeywordKo } from "./summarize";
+import { batchTranslateTitles, classifyKeywordType, naturalizeKeywordKo } from "./summarize";
+import { writeTopicSummary, type SummaryArticle } from "./topic_summary";
 import type { KeywordLocaleAction } from "./summarize";
 import { fetchTopSourceFullTexts } from "./jina_reader";
 import { batchExtractOgImages } from "./og-parser";
@@ -37,6 +62,8 @@ import {
   buildKeywordPolicyMap,
   calculateKeywordPolicyDelta,
   calculateStabilityDelta,
+  DEV_RELEASE_GROUP_KEY,
+  separateDevReleases,
   suppressVersionFamilyDuplicates,
   type RankingHistoryStats,
 } from "./ranking_policy";
@@ -62,21 +89,26 @@ import {
   completeSnapshot,
   deleteSnapshotIfEmpty,
   insertKeyword,
+  setKeywordGroup,
   insertSource,
-  getPreviousRanks,
   getRecentSnapshots,
   getTopKeywords,
-  findCachedKeyword,
+  getSummarizedKeywords,
+  getSourcesByKeyword,
   upsertKeywordAliases,
   getSourceIngestionStates,
   upsertSourceIngestionState,
   getActiveManualKeywords,
   insertSnapshotCandidates,
   getRankingWeights,
-  getCanonicalKeywordIdsByAliases,
+  getRecentKeywordNames,
 } from "@/lib/db/queries";
-import type { Keyword, Source, SourceIngestionState } from "@/lib/db/queries";
+import type { Snapshot, Source, SourceIngestionState } from "@/lib/db/queries";
 const RANKING_CANDIDATE_LIMIT = 20;
+/** Tavily 한도를 다 썼을 때 한 회차에 쓰는 대체 검색(Exa) 수. 월 무료 금액 안에 든다. */
+const EXA_SEARCHES_PER_RUN = 10;
+/** 이름표를 이어받을 때 돌아보는 기간. */
+const KEYWORD_NAME_HISTORY_DAYS = 90;
 const DEFAULT_DETAILED_KEYWORD_LIMIT = 10;
 
 function parsePositiveIntEnv(
@@ -159,27 +191,25 @@ interface PipelineRuntimeProfile {
 
 interface SourcePlan {
   key: string;
-  collect: (windowHours: number) => Promise<RssItem[]>;
+  collect: (windowHours: number) => Promise<RssItem[] | SourceReport>;
 }
 
+/** 같은 글이 여러 소스에 있으면 앞에 적힌 소스의 것을 쓴다. 공식·큐레이션 소스를 위에 둔다. */
 const SOURCE_PLANS: SourcePlan[] = [
-  { key: "product_hunt_top", collect: (windowHours) => collectProductHuntTopItems(windowHours) },
-  { key: "rss", collect: (windowHours) => collectRssItems(windowHours) },
-  { key: "hn", collect: (windowHours) => collectHnItems(windowHours) },
-  { key: "gdelt", collect: (windowHours) => collectGdeltItems(windowHours) },
-  { key: "github", collect: (windowHours) => collectGithubItems(windowHours) },
-  { key: "github_md", collect: (windowHours) => collectGithubMdItems(windowHours) },
-  { key: "youtube", collect: (windowHours) => collectYoutubeItems(windowHours) },
-  { key: "github_releases", collect: (windowHours) => collectGithubReleaseItems(windowHours) },
-  { key: "changelog", collect: (windowHours) => collectChangelogItems(windowHours) },
-  { key: "techmeme", collect: (windowHours) => collectTechmemeItems(windowHours) },
-  { key: "google_alerts", collect: (windowHours) => collectGoogleAlertsItems(windowHours) },
-  { key: "reddit", collect: (windowHours) => collectRedditItems(windowHours) },
-  { key: "openrouter", collect: (windowHours) => collectOpenRouterItems(windowHours) },
-  { key: "huggingface", collect: (windowHours) => collectHuggingFaceItems(windowHours) },
-  { key: "vendor_announcements", collect: (windowHours) => collectVendorAnnouncementItems(windowHours) },
-  { key: "bluesky", collect: (windowHours) => collectBlueskyItems(windowHours) },
-  { key: "koraia", collect: (windowHours) => collectKoraiaItems(windowHours) },
+  { key: "product_hunt_top", collect: collectProductHuntTopItems },
+  { key: "rss", collect: collectRssItems },
+  { key: "vendor_announcements", collect: collectVendorAnnouncementItems },
+  { key: "github_releases", collect: collectGithubReleaseItems },
+  { key: "changelog", collect: collectProviderChangelogItems },
+  { key: "openrouter", collect: collectOpenRouterItems },
+  { key: "huggingface", collect: collectHuggingFaceItems },
+  { key: "youtube", collect: collectYoutubeItems },
+  { key: "techmeme", collect: collectTechmemeItems },
+  { key: "hn", collect: collectHnItems },
+  { key: "github", collect: collectGithubItems },
+  { key: "reddit", collect: collectRedditItems },
+  { key: "bluesky", collect: collectBlueskyItems },
+  { key: "koraia", collect: collectKoraiaItems },
 ];
 
 function resolveSourceWindowProfile(): SourceWindowProfile {
@@ -367,11 +397,19 @@ function pickLatestPublishedAt(items: RssItem[]): string | null {
   return new Date(latestMs).toISOString();
 }
 
+interface SourceResult {
+  readonly key: string;
+  readonly status: SourceStatus;
+  readonly items: readonly RssItem[];
+  /** 실패하거나 꺼진 까닭. 서버 로그에만 쓴다. */
+  readonly detail: string;
+}
+
 async function collectWithIncrementalWindow(
   profile: PipelineRuntimeProfile,
   plan: SourcePlan,
   stateMap: Map<string, SourceIngestionState>
-): Promise<RssItem[]> {
+): Promise<SourceResult> {
   const diagnosticStarted = Date.now();
   const stateKey = `${profile.mode}:${plan.key}`;
   const windowHours = resolveIncrementalWindowHours(
@@ -380,36 +418,61 @@ async function collectWithIncrementalWindow(
   );
 
   try {
-    const items = await plan.collect(windowHours);
-    const latestPublishedAt = pickLatestPublishedAt(items);
+    const collected = await plan.collect(windowHours);
+    const report: SourceReport = Array.isArray(collected)
+      ? { items: collected, partCount: 1, problems: [] }
+      : collected;
 
-    try {
-      await upsertSourceIngestionState({
-        source_key: stateKey,
-        last_success_at_utc: new Date().toISOString(),
-        last_published_at_utc: latestPublishedAt,
-        last_item_count: items.length,
-        last_window_hours: windowHours,
-      });
-    } catch (stateErr) {
-      console.warn(
-        `[snapshot] [${profile.mode}] [source:${plan.key}] State upsert failed: ${(stateErr as Error).message}`
-      );
+    if (canAdvanceWindow(report)) {
+      try {
+        await upsertSourceIngestionState({
+          source_key: stateKey,
+          last_success_at_utc: new Date().toISOString(),
+          last_published_at_utc: pickLatestPublishedAt(report.items),
+          last_item_count: report.items.length,
+          last_window_hours: windowHours,
+        });
+      } catch (stateErr) {
+        console.warn(
+          `[snapshot] [${profile.mode}] [source:${plan.key}] State upsert failed: ${(stateErr as Error).message}`
+        );
+      }
     }
 
-    console.log(
-      `[snapshot] [${profile.mode}] [source:${plan.key}] windowHours=${windowHours}, items=${items.length}`
-    );
-    recordDiagnostic(`ingestion_${plan.key}`, items.length ? "ok" : "empty", {
-      outputCount: items.length, durationMs: Date.now() - diagnosticStarted,
+    recordDiagnostic(`ingestion_${plan.key}`, report.items.length ? "ok" : "empty", {
+      outputCount: report.items.length,
+      droppedCount: report.problems.length,
+      durationMs: Date.now() - diagnosticStarted,
     });
-    return items;
+    return {
+      key: plan.key,
+      status: statusOf(report),
+      items: report.items,
+      detail: report.problems.length
+        ? `${report.problems.length}/${report.partCount} failed (${formatProblems(report.problems)})`
+        : "",
+    };
   } catch (err) {
-    recordDiagnostic(`ingestion_${plan.key}`, diagnosticFailure(err), { durationMs: Date.now() - diagnosticStarted });
-    console.warn(
-      `[snapshot] [${profile.mode}] [source:${plan.key}] Failed: ${(err as Error).message}`
-    );
-    return [];
+    // 실패한 소스는 마지막 성공 시각을 그대로 둔다. 다음 회차가 그때부터 다시 모은다.
+    const disabled = err instanceof SourceDisabledError;
+    recordDiagnostic(`ingestion_${plan.key}`, disabled ? "disabled" : diagnosticFailure(err), {
+      durationMs: Date.now() - diagnosticStarted,
+    });
+    return { key: plan.key, status: disabled ? "disabled" : "failed", items: [], detail: describeError(err) };
+  }
+}
+
+/** 소스마다 한 줄. 고장은 경고로 남겨 로그에서 바로 걸러 볼 수 있게 한다. */
+function logSourceResults(results: readonly SourceResult[]): void {
+  const count = (status: SourceStatus) => results.filter((result) => result.status === status).length;
+  console.log(
+    `[sources] ok=${count("ok")} empty=${count("empty")} partial=${count("partial")} ` +
+      `failed=${count("failed")} disabled=${count("disabled")}`
+  );
+  for (const { key, status, items, detail } of results) {
+    const line = `[sources] ${key} status=${status} items=${items.length}${detail ? ` ${detail}` : ""}`;
+    if (status === "failed" || status === "partial") console.warn(line);
+    else console.log(line);
   }
 }
 
@@ -641,227 +704,294 @@ async function ensureLocalizedStoredSources(sources: Source[]): Promise<Source[]
 
 // ─── Per-keyword processor ────────────────────────────────────────────────────
 
-async function processKeyword(
+/** 이 소식을 어떻게 만들지. 상세 처리를 시작하기 전에 순위 순서대로 정해 둔다. */
+interface TopicWork {
+  readonly eventContext: EventContext;
+  /** 며칠 안에 같은 소식을 다뤘으면 그때의 요약과 출처. */
+  readonly stored: (ReusableTopic & { readonly sources: readonly Source[] }) | null;
+  /** 저장된 요약을 새 기사로 다시 쓸지. */
+  readonly refresh: boolean;
+  readonly search: SearchPlan;
+}
+
+interface TopicContent {
+  readonly summaryKo: string;
+  readonly summaryEn: string;
+  readonly bulletsKo: string;
+  readonly bulletsEn: string;
+}
+
+const DEFAULT_IMAGE = "/images/default-thumbnail.png";
+
+/** 별칭은 검색에 쓰인다. 다른 제품으로 읽힐 수 있는 이름은 저장하지 않는다. */
+function aliasesToStore(keyword: NormalizedKeyword, localized: { ko: string; en: string }): string[] {
+  const translated = [localized.ko, localized.en].filter(
+    (name) => compareTopicNames(keyword.keyword, name) !== "different"
+  );
+  return [keyword.keyword, ...keyword.aliases, ...translated];
+}
+
+function scoreColumns(item: RankedKeywordWithDelta) {
+  return {
+    score: item.score.total,
+    score_recency: item.score.recency,
+    score_frequency: item.score.frequency,
+    score_authority: item.score.authority,
+    score_velocity: item.score.velocity,
+    score_engagement: item.score.engagement,
+    score_internal: item.score.internal,
+  };
+}
+
+/** 요약과 출처 없이 이름과 순위만 저장한다. */
+async function saveKeywordWithoutDetails(
   item: RankedKeywordWithDelta,
   snapshotId: string,
-  defaultImage: string,
-  allowExternalEnrichmentForNewKeywords: boolean,
-  forceExternalEnrichmentForKeyword: boolean,
-  allSourceItems: RssItem[] = [],
-  // pre-pass에서 미리 조회해 둔 캐시 조회 결과. Step 8 진입 전에 이미 1회
-  // findCachedKeyword를 호출했으므로 processKeyword 내부에서는 재조회하지 않는다.
-  precomputedCached: { keyword: Keyword; sources: Source[] } | null = null,
-  // pre-pass에서 배치 계산해 둔 신규 키워드 로컬라이즈 결과 (ensureLocalizedKeyword 참고)
-  localizationPrebatchMap?: Map<string, { ko: string; en: string }>
-): Promise<{ reused: boolean }> {
-  const kw = item.keyword;
-  const keywordAliases = [kw.keyword, ...kw.aliases];
-
-  const cached = precomputedCached &&
-    isAllowedEvidence({ url: precomputedCached.keyword.top_source_url ?? "", domain: precomputedCached.keyword.top_source_domain ?? "" }) &&
-    precomputedCached.sources.every(isAllowedEvidence)
-    ? precomputedCached : null;
-
-  if (cached) {
-    const localizedKeyword = await ensureLocalizedKeyword(
-      kw.keyword,
-      cached.keyword.keyword_ko,
-      cached.keyword.keyword_en,
-      localizationPrebatchMap
-    );
-    const localizedSources = await ensureLocalizedStoredSources(cached.sources);
-    const primaryType = determinePrimaryType(localizedSources);
-    const topSource = pickPrimarySource(localizedSources, primaryType, kw.keyword);
-    recordDiagnostic("cache", "reused", {
-      cacheSnapshotAgeHours: Math.max(0, Math.floor((Date.now() - Date.parse(cached.keyword.created_at)) / 3_600_000)),
-    });
-    observeSources(localizedSources, cached.keyword.summary_short, topSource?.url);
-
-    console.log(`[snapshot] [REUSE] ${kw.keyword} (rank ${item.rank})`);
-    await insertKeyword({
-      snapshot_id: snapshotId,
-      keyword_id: kw.keywordId,
-      keyword: kw.keyword,
-      keyword_ko: localizedKeyword.ko,
-      keyword_en: localizedKeyword.en,
-      rank: item.rank,
-      delta_rank: item.deltaRank,
-      is_new: false,
-      score: item.score.total,
-      score_recency: item.score.recency,
-      score_frequency: item.score.frequency,
-      score_authority: item.score.authority,
-      score_velocity: item.score.velocity,
-      score_engagement: item.score.engagement,
-      score_internal: item.score.internal,
-      summary_short: cached.keyword.summary_short,
-      summary_short_en: cached.keyword.summary_short_en,
-      bullets_ko: cached.keyword.bullets_ko,
-      bullets_en: cached.keyword.bullets_en,
-      primary_type: primaryType,
-      top_source_title: topSource?.title ?? cached.keyword.top_source_title,
-      top_source_title_ko:
-        topSource?.title_ko ??
-        cached.keyword.top_source_title_ko ??
-        topSource?.title ??
-        cached.keyword.top_source_title,
-      top_source_title_en:
-        topSource?.title_en ??
-        cached.keyword.top_source_title_en ??
-        topSource?.title ??
-        cached.keyword.top_source_title,
-      top_source_url: topSource?.url ?? cached.keyword.top_source_url,
-      top_source_domain: topSource?.domain ?? cached.keyword.top_source_domain,
-      top_source_image_url: topSource?.image_url ?? cached.keyword.top_source_image_url,
-    });
-    await upsertKeywordAliases(kw.keywordId, [
-      ...keywordAliases,
-      localizedKeyword.ko,
-      localizedKeyword.en,
-    ]);
-
-    // source insert 병렬화
-    await Promise.all(
-      localizedSources.map((src) =>
-        insertSource({
-          snapshot_id: snapshotId,
-          keyword_id: kw.keywordId,
-          type: src.type,
-          title: src.title,
-          url: src.url,
-          domain: src.domain,
-          published_at_utc: src.published_at_utc,
-          snippet: src.snippet,
-          image_url: src.image_url,
-          title_ko: src.title_ko,
-          title_en: src.title_en,
-          provider: src.provider,
-        })
-      )
-    );
-    return { reused: true };
-  }
-
-  const allowExternalEnrichment =
-    allowExternalEnrichmentForNewKeywords || forceExternalEnrichmentForKeyword;
-
-  if (!allowExternalEnrichment) {
-    recordDiagnostic("enrichment", "disabled");
-    const localizedKeyword = await ensureLocalizedKeyword(
-      kw.keyword,
-      undefined,
-      undefined,
-      localizationPrebatchMap
-    );
-    await insertKeyword({
-      snapshot_id: snapshotId,
-      keyword_id: kw.keywordId,
-      keyword: kw.keyword,
-      keyword_ko: localizedKeyword.ko,
-      keyword_en: localizedKeyword.en,
-      rank: item.rank,
-      delta_rank: item.deltaRank,
-      is_new: item.isNew,
-      score: item.score.total,
-      score_recency: item.score.recency,
-      score_frequency: item.score.frequency,
-      score_authority: item.score.authority,
-      score_velocity: item.score.velocity,
-      score_engagement: item.score.engagement,
-      score_internal: item.score.internal,
-      summary_short: "",
-      summary_short_en: "",
-      bullets_ko: "[]",
-      bullets_en: "[]",
-      primary_type: "news",
-      top_source_title: null,
-      top_source_title_ko: null,
-      top_source_title_en: null,
-      top_source_url: null,
-      top_source_domain: null,
-      top_source_image_url: null,
-    });
-    await upsertKeywordAliases(kw.keywordId, [
-      ...keywordAliases,
-      localizedKeyword.ko,
-      localizedKeyword.en,
-    ]);
-    return { reused: false };
-  }
-
-  // ── 신규: Tavily 수집 ────────────────────────────────────────────
-  console.log(`[snapshot] [NEW]   ${kw.keyword} (rank ${item.rank})`);
-  const eventContext = buildEventContext(kw, allSourceItems);
-  const sourcesMap = await collectSources(kw.keyword, eventContext);
-  const allSources = [
-    ...sourcesMap.news,
-    ...sourcesMap.social,
-    ...sourcesMap.data,
-  ];
-
-  const urlsToFetch = allSources.filter((s) => !s.imageUrl).slice(0, 10).map((s) => s.url);
-  const ogMap = await batchExtractOgImages(urlsToFetch);
-  for (const source of allSources) {
-    if (!source.imageUrl && ogMap.has(source.url)) {
-      source.imageUrl = ogMap.get(source.url) ?? null;
-    }
-  }
-
-  // RSS 원본 기사에서 컨텍스트 추출 (이벤트 컨텍스트 재사용)
-  const rssContext = eventContext.articles.map((article) => ({
-    title: article.title,
-    snippet: article.snippet,
-    publishedAt: article.publishedAt,
-    domain: article.domain,
-  }));
-  const latestTriggerPublishedAt = eventContext.articles.reduce<string | null>(
-    (latest, article) =>
-      article.publishedAt && (!latest || article.publishedAt > latest)
-        ? article.publishedAt
-        : latest,
-    null
-  );
-
-  // Jina Reader로 상위 소스 전문(全文) 보강 (실패해도 스니펫 기반 요약으로 폴백됨)
-  const fullTexts = await fetchTopSourceFullTexts(
-    sourcesMap.news.length > 0 ? sourcesMap.news : allSources,
-    2
-  );
-
-  const summaries = await generateSummaries(
-    kw.keyword,
-    sourcesMap.news.length > 0 ? sourcesMap.news : allSources.slice(0, 5),
-    rssContext,
-    {
-      isNew: item.isNew,
-      matchedArticleCount: eventContext.articles.length,
-      latestTriggerPublishedAt,
-    },
-    fullTexts
-  );
-  const localizedKeyword = await ensureLocalizedKeyword(
-    kw.keyword,
+  localizationPrebatchMap: Map<string, { ko: string; en: string }>
+): Promise<void> {
+  const localized = await ensureLocalizedKeyword(
+    item.keyword.keyword,
     undefined,
     undefined,
     localizationPrebatchMap
   );
+  await insertKeyword({
+    snapshot_id: snapshotId,
+    keyword_id: item.keyword.keywordId,
+    keyword: item.keyword.keyword,
+    keyword_ko: localized.ko,
+    keyword_en: localized.en,
+    rank: item.rank,
+    delta_rank: item.deltaRank,
+    is_new: item.isNew,
+    ...scoreColumns(item),
+    summary_short: "",
+    summary_short_en: "",
+    bullets_ko: "[]",
+    bullets_en: "[]",
+    primary_type: "news",
+    top_source_title: null,
+    top_source_title_ko: null,
+    top_source_title_en: null,
+    top_source_url: null,
+    top_source_domain: null,
+    top_source_image_url: null,
+  });
+  await upsertKeywordAliases(item.keyword.keywordId, aliasesToStore(item.keyword, localized));
+}
+
+async function reuseStoredTopic(
+  item: RankedKeywordWithDelta,
+  stored: NonNullable<TopicWork["stored"]>,
+  snapshotId: string,
+  localizationPrebatchMap: Map<string, { ko: string; en: string }>
+): Promise<void> {
+  const kw = item.keyword;
+  const localizedKeyword = await ensureLocalizedKeyword(
+    kw.keyword,
+    stored.keyword.keyword_ko,
+    stored.keyword.keyword_en,
+    localizationPrebatchMap
+  );
+  const localizedSources = await ensureLocalizedStoredSources([...stored.sources]);
+  const primaryType = determinePrimaryType(localizedSources);
+  const topSource = pickPrimarySource(localizedSources, primaryType, kw.keyword);
+  recordDiagnostic("cache", "reused", {
+    cacheSnapshotAgeHours: Math.max(0, Math.floor((Date.now() - stored.writtenAt.getTime()) / 3_600_000)),
+  });
+  observeSources(localizedSources, stored.keyword.summary_short, topSource?.url);
+
+  console.log(`[snapshot] [REUSE] ${kw.keyword} (rank ${item.rank})`);
+  await insertKeyword({
+    snapshot_id: snapshotId,
+    keyword_id: kw.keywordId,
+    keyword: kw.keyword,
+    keyword_ko: localizedKeyword.ko,
+    keyword_en: localizedKeyword.en,
+    rank: item.rank,
+    delta_rank: item.deltaRank,
+    is_new: false,
+    ...scoreColumns(item),
+    summary_short: stored.keyword.summary_short,
+    summary_short_en: stored.keyword.summary_short_en,
+    bullets_ko: stored.keyword.bullets_ko,
+    bullets_en: stored.keyword.bullets_en,
+    primary_type: primaryType,
+    top_source_title: topSource?.title ?? stored.keyword.top_source_title,
+    top_source_title_ko:
+      topSource?.title_ko ??
+      stored.keyword.top_source_title_ko ??
+      topSource?.title ??
+      stored.keyword.top_source_title,
+    top_source_title_en:
+      topSource?.title_en ??
+      stored.keyword.top_source_title_en ??
+      topSource?.title ??
+      stored.keyword.top_source_title,
+    top_source_url: topSource?.url ?? stored.keyword.top_source_url,
+    top_source_domain: topSource?.domain ?? stored.keyword.top_source_domain,
+    top_source_image_url: topSource?.image_url ?? stored.keyword.top_source_image_url,
+  });
+  await upsertKeywordAliases(kw.keywordId, aliasesToStore(kw, localizedKeyword));
+
+  await Promise.all(
+    localizedSources.map((src) =>
+      insertSource({
+        snapshot_id: snapshotId,
+        keyword_id: kw.keywordId,
+        type: src.type,
+        title: src.title,
+        url: src.url,
+        domain: src.domain,
+        published_at_utc: src.published_at_utc,
+        snippet: src.snippet,
+        image_url: src.image_url,
+        title_ko: src.title_ko,
+        title_en: src.title_en,
+        provider: src.provider,
+      })
+    )
+  );
+}
+
+function toStoredTavilySource(source: Source): TavilySource {
+  return {
+    title: source.title,
+    url: source.url,
+    domain: source.domain,
+    snippet: source.snippet ?? "",
+    imageUrl: source.image_url === DEFAULT_IMAGE ? null : source.image_url,
+    publishedAt: source.published_at_utc ? new Date(source.published_at_utc).toISOString() : null,
+    type: source.type === "social" || source.type === "data" ? source.type : "news",
+    provider: (source.provider ?? undefined) as TavilySource["provider"],
+  };
+}
+
+function toSummaryArticle(source: TavilySource): SummaryArticle {
+  return {
+    title: source.title,
+    text: source.excerpt ?? source.snippet,
+    domain: source.domain,
+    publishedAt: source.publishedAt,
+  };
+}
+
+const MAX_SUMMARY_ARTICLES = 6;
+const MAX_SUMMARY_BACKGROUND = 6;
+
+async function writeContent(
+  keyword: string,
+  eventContext: EventContext,
+  sources: readonly TavilySource[]
+): Promise<TopicContent | null> {
+  const newsUrls = new Set(eventContext.articles.map((article) => normalizeUrlKey(article.url)));
+  const earlierNews = sources.filter(
+    (source) => source.provider === "origin" && !newsUrls.has(normalizeUrlKey(source.url))
+  );
+  const background = sources.filter((source) => source.provider !== "origin");
+  const fullTexts = await fetchTopSourceFullTexts(
+    [
+      ...eventContext.articles,
+      ...background.filter((source) => source.type === "news"),
+      ...earlierNews,
+      ...background,
+    ],
+    2
+  );
+  const summary = await writeTopicSummary({
+    keyword,
+    articles: [
+      ...eventContext.articles.map((article) => ({ ...article, text: article.excerpt })),
+      ...earlierNews.map(toSummaryArticle),
+    ].slice(0, MAX_SUMMARY_ARTICLES),
+    background: background.slice(0, MAX_SUMMARY_BACKGROUND).map(toSummaryArticle),
+    fullTexts,
+  });
+  return summary && {
+    summaryKo: summary.ko.summary,
+    summaryEn: summary.en.summary,
+    bulletsKo: JSON.stringify(summary.ko.bullets),
+    bulletsEn: JSON.stringify(summary.en.bullets),
+  };
+}
+
+async function processKeyword(
+  item: RankedKeywordWithDelta,
+  snapshotId: string,
+  work: TopicWork,
+  allowExternalEnrichment: boolean,
+  useTavily: boolean,
+  localizationPrebatchMap: Map<string, { ko: string; en: string }>
+): Promise<{ reused: boolean }> {
+  const kw = item.keyword;
+  const { stored, eventContext } = work;
+
+  if (stored && !work.refresh) {
+    await reuseStoredTopic(item, stored, snapshotId, localizationPrebatchMap);
+    return { reused: true };
+  }
+  if (!allowExternalEnrichment) {
+    recordDiagnostic("enrichment", "disabled");
+    await saveKeywordWithoutDetails(item, snapshotId, localizationPrebatchMap);
+    return { reused: false };
+  }
+
+  console.log(`[snapshot] [${stored ? "REFRESH" : "NEW"}] ${kw.keyword} (rank ${item.rank})`);
+  // 다시 쓰는 소식은 이미 조사한 출처에 새 기사만 더한다. 유료 검색은 처음 한 번뿐이다.
+  const sourcesMap = stored
+    ? mergeOriginSources(eventContext, stored.sources.map(toStoredTavilySource))
+    : await collectSources(kw.keyword, eventContext, { plan: work.search, useTavily });
+  const allSources = [...sourcesMap.news, ...sourcesMap.social, ...sourcesMap.data];
+
+  const [ogMap, written] = await Promise.all([
+    batchExtractOgImages(allSources.filter((source) => !source.imageUrl).slice(0, 10).map((source) => source.url)),
+    writeContent(kw.keyword, eventContext, allSources),
+  ]);
+  for (const source of allSources) {
+    source.imageUrl ??= ogMap.get(source.url) ?? null;
+  }
+  if (!written && stored && !isPlaceholderSummary(stored.keyword)) {
+    // 새로 쓰지 못했으면 전에 쓴 글을 그대로 둔다. 다음 회차에 다시 시도한다.
+    await reuseStoredTopic(item, stored, snapshotId, localizationPrebatchMap);
+    return { reused: true };
+  }
+
+  const localizedKeyword = await ensureLocalizedKeyword(
+    kw.keyword,
+    stored?.keyword.keyword_ko,
+    stored?.keyword.keyword_en,
+    localizationPrebatchMap
+  );
   const primaryType = determinePrimaryType(allSources);
   const topSource = pickPrimarySource(allSources, primaryType, kw.keyword);
-  observeSources(allSources, summaries.ko.summary, topSource?.url);
 
-  // 소스 제목 번역 (배치)
-  const sourceEntries = Object.entries(sourcesMap).flatMap(([type, typeItems]) =>
-    typeItems.slice(0, 8).map((source) => ({ type, source }))
+  // 소스 제목 번역 (배치). 이미 번역해 둔 제목은 다시 번역하지 않는다.
+  const localizedByUrl = new Map(
+    (stored?.sources ?? []).flatMap((source) =>
+      source.title_ko && source.title_en
+        ? [[source.url, { ko: source.title_ko, en: source.title_en }] as const]
+        : []
+    )
   );
-  const originalTitles = sourceEntries.map((entry) => entry.source.title);
-  const localizedTitles = await localizeTitlesBilingually(originalTitles);
-  const localizedByUrl = new Map<string, { ko: string; en: string }>();
-  sourceEntries.forEach(({ source }, index) => {
-    localizedByUrl.set(source.url, localizedTitles[index]);
-  });
-  const topSourceLocalized = topSource
-    ? localizedByUrl.get(topSource.url) ?? (await localizeTitlesBilingually([topSource.title]))[0]
-    : null;
+  const sourceEntries = Object.entries(sourcesMap).flatMap(([type, typeItems]) =>
+    typeItems.slice(0, 8).map((source) => ({ type: type as "news" | "social" | "data", source }))
+  );
+  const untranslated = [...sourceEntries.map(({ source }) => source), ...(topSource ? [topSource] : [])].filter(
+    (source, index, list) =>
+      !localizedByUrl.has(source.url) && list.findIndex((other) => other.url === source.url) === index
+  );
+  const localizedTitles = await localizeTitlesBilingually(untranslated.map((source) => source.title));
+  untranslated.forEach((source, index) => localizedByUrl.set(source.url, localizedTitles[index]));
+  const topTitle = topSource ? localizedByUrl.get(topSource.url) : undefined;
+
+  // AI가 글을 쓰지 못했으면 꾸며 낸 문장 대신 대표 기사 제목을 보여 준다.
+  const content: TopicContent = written ?? {
+    summaryKo: topTitle?.ko ?? "",
+    summaryEn: topTitle?.en ?? "",
+    bulletsKo: "[]",
+    bulletsEn: "[]",
+  };
+  observeSources(allSources, content.summaryKo, topSource?.url);
 
   await insertKeyword({
     snapshot_id: snapshotId,
@@ -871,53 +1001,143 @@ async function processKeyword(
     keyword_en: localizedKeyword.en,
     rank: item.rank,
     delta_rank: item.deltaRank,
-    is_new: item.isNew,
-    score: item.score.total,
-    score_recency: item.score.recency,
-    score_frequency: item.score.frequency,
-    score_authority: item.score.authority,
-    score_velocity: item.score.velocity,
-    score_engagement: item.score.engagement,
-    score_internal: item.score.internal,
-    summary_short: summaries.ko.summary,
-    summary_short_en: summaries.en.summary,
-    bullets_ko: JSON.stringify(summaries.ko.bullets),
-    bullets_en: JSON.stringify(summaries.en.bullets),
+    is_new: stored ? false : item.isNew,
+    ...scoreColumns(item),
+    summary_short: content.summaryKo,
+    summary_short_en: content.summaryEn,
+    bullets_ko: content.bulletsKo,
+    bullets_en: content.bulletsEn,
     primary_type: primaryType,
     top_source_title: topSource?.title ?? null,
-    top_source_title_ko: topSourceLocalized?.ko ?? topSource?.title ?? null,
-    top_source_title_en: topSourceLocalized?.en ?? topSource?.title ?? null,
+    top_source_title_ko: topTitle?.ko ?? null,
+    top_source_title_en: topTitle?.en ?? null,
     top_source_url: topSource?.url ?? null,
     top_source_domain: topSource?.domain ?? null,
     top_source_image_url: topSource?.imageUrl ?? null,
   });
-  await upsertKeywordAliases(kw.keywordId, [
-    ...keywordAliases,
-    localizedKeyword.ko,
-    localizedKeyword.en,
-  ]);
+  await upsertKeywordAliases(kw.keywordId, aliasesToStore(kw, localizedKeyword));
 
-  // source insert 병렬화
   await Promise.all(
-    sourceEntries.map(({ type, source }, idx) =>
+    sourceEntries.map(({ type, source }) =>
       insertSource({
         snapshot_id: snapshotId,
         keyword_id: kw.keywordId,
-        type: type as "news" | "social" | "data",
+        type,
         title: source.title,
         url: source.url,
         domain: source.domain,
         published_at_utc: source.publishedAt,
         snippet: source.snippet || null,
-        image_url: source.imageUrl ?? defaultImage,
-        title_ko: localizedTitles[idx]?.ko ?? source.title,
-        title_en: localizedTitles[idx]?.en ?? source.title,
+        image_url: source.imageUrl ?? DEFAULT_IMAGE,
+        title_ko: localizedByUrl.get(source.url)?.ko ?? source.title,
+        title_en: localizedByUrl.get(source.url)?.en ?? source.title,
         provider: source.provider ?? null,
       })
     )
   );
 
   return { reused: false };
+}
+
+/** 저장된 출처에서 이 소식을 다루지 않는 원본 기사를 뺀다. 예전의 헐거운 짝짓기로 섞여 든 것들이다. */
+function dropUnrelatedOrigins(keyword: string, sources: readonly Source[]): Source[] {
+  const names = buildEvidenceNames(keyword, []);
+  return sources.filter((source) => {
+    if (source.provider !== "origin") return true;
+    const article = prepareArticle({ title: source.title, summary: source.snippet ?? "" });
+    return classifyEvidence(names, article) !== "none" || sharesSpecificWord(names, article);
+  });
+}
+
+/** 상위 소식마다 다시 쓸지, 이어 쓸지, 새로 조사할지와 유료 검색 횟수를 정한다. */
+async function planTopicWork(
+  ranked: readonly RankedKeywordWithDelta[],
+  allItems: readonly RssItem[],
+  history: readonly Snapshot[],
+  now: Date
+): Promise<{ workById: Map<string, TopicWork>; useTavily: boolean }> {
+  const reusable = indexReusableTopics(
+    await getSummarizedKeywords(history.map((snapshot) => snapshot.snapshot_id)),
+    now
+  );
+  const drafts = await Promise.all(
+    ranked.map(async ({ keyword }) => {
+      const topic = reusable.get(parseTopicIdentity(keyword.keyword).key);
+      const eventContext = buildEventContext(keyword, allItems);
+      if (!topic) return { keyword, eventContext, stored: null };
+      const sources = dropUnrelatedOrigins(
+        keyword.keyword,
+        await getSourcesByKeyword(topic.keyword.snapshot_id, topic.keyword.keyword_id)
+      );
+      const isUsable =
+        sources.length > 0 &&
+        sources.every(isAllowedEvidence) &&
+        isAllowedEvidence({
+          url: topic.keyword.top_source_url ?? "",
+          domain: topic.keyword.top_source_domain ?? "",
+        });
+      return { keyword, eventContext, stored: isUsable ? { ...topic, sources } : null };
+    })
+  );
+
+  const refreshIds = selectRefreshes(
+    drafts.flatMap(({ keyword, eventContext, stored }) =>
+      stored
+        ? [{
+            keywordId: keyword.keywordId,
+            writtenAt: stored.writtenAt,
+            isPlaceholder: isPlaceholderSummary(stored.keyword),
+            storedOriginUrls: stored.sources
+              .filter((source) => source.provider === "origin")
+              .map((source) => normalizeUrlKey(source.url)),
+            articles: eventContext.articles.map((article) => ({
+              url: normalizeUrlKey(article.url),
+              publishedAt: article.publishedAt,
+            })),
+          }]
+        : []
+    ),
+    now
+  );
+
+  const needs = drafts
+    .filter(({ stored }) => stored === null)
+    .map(({ keyword, eventContext }) => ({
+      keywordId: keyword.keywordId,
+      originDomainCount: new Set(eventContext.articles.map((article) => article.domain)).size,
+    }));
+  const remaining = needs.length > 0 ? await fetchRemainingCredits() : 0;
+  const tavilyCredits = calculateRunCredits({
+    remaining,
+    now,
+    runsPerDay: measureRunsPerDay(history.map((snapshot) => new Date(snapshot.created_at)), now),
+  });
+  const useTavily = tavilyCredits > 0;
+  const credits = useTavily ? tavilyCredits : isExaEnabled() ? EXA_SEARCHES_PER_RUN : 0;
+  const searches = allocateSearches(needs, credits);
+  const planned = [...searches.values()].reduce(
+    (sum, plan) => sum + Number(plan.broad) + Number(plan.community),
+    0
+  );
+  console.log(
+    `[snapshot] Topic plan: new=${needs.length}, refresh=${refreshIds.size}, reuse=${drafts.length - needs.length - refreshIds.size}; ` +
+      `paid searches=${planned}/${credits} via ${useTavily ? "tavily" : "exa"}`
+  );
+
+  return {
+    useTavily,
+    workById: new Map(
+      drafts.map(({ keyword, eventContext, stored }) => [
+        keyword.keywordId,
+        {
+          eventContext,
+          stored,
+          refresh: refreshIds.has(keyword.keywordId),
+          search: searches.get(keyword.keywordId) ?? NO_SEARCH,
+        },
+      ])
+    ),
+  };
 }
 
 // ─── Main pipeline ────────────────────────────────────────────────────────────
@@ -942,16 +1162,10 @@ async function runSnapshotPipelineInternal(
     `[snapshot] Config: mode=${mode}, detailedLimit=${profile.detailedKeywordLimit}, keywordConcurrency=${KEYWORD_CONCURRENCY}, lightweightConcurrency=${LIGHTWEIGHT_CONCURRENCY}, scheduleUtc=${profile.scheduleUtc.map((slot) => `${String(slot.hour).padStart(2, "0")}:${String(slot.minute).padStart(2, "0")}`).join(",")}, recencyHalfLifeHours=${profile.scoring.recencyHalfLifeHours}, velocityWindow=${profile.scoring.velocityRecentWindowHours}h+${profile.scoring.velocityBaselineWindowHours}h, enrichmentForNew=${profile.allowExternalEnrichmentForNewKeywords}`
   );
 
-  // 캐시 재사용 범위: 최근 4개 스냅샷 (약 24h)
   // 히스토리 범위: 최근 16개 스냅샷 (cron 4x/day × 4일) — appearances >= 8·12 패널티 도달 가능
-  const CACHE_SNAPSHOTS = 4;
   const HISTORY_SNAPSHOTS = 16;
-  const [recentSnapshots, historySnapshots] = await Promise.all([
-    getRecentSnapshots(CACHE_SNAPSHOTS, mode),
-    getRecentSnapshots(HISTORY_SNAPSHOTS, mode),
-  ]);
-  const prevSnapshot = recentSnapshots[0] ?? null; // delta rank 계산용
-  const recentSnapshotIds = recentSnapshots.map((s) => s.snapshot_id);
+  const historySnapshots = await getRecentSnapshots(HISTORY_SNAPSHOTS, mode);
+  const prevSnapshot = historySnapshots[0] ?? null; // delta rank 계산용
 
   // 1) 전체 소스 병렬 수집
   console.log("[snapshot] Step 1: Collecting items from all sources...");
@@ -959,75 +1173,27 @@ async function runSnapshotPipelineInternal(
   const sourceStateMap = new Map<string, SourceIngestionState>(
     sourceStates.map((state) => [state.source_key, state])
   );
-  // 주의: 구조 분해 순서는 SOURCE_PLANS 배열 순서와 정확히 일치해야 한다.
-  // (과거 techmeme/google_alerts 추가 시 구조 분해 누락으로 reddit 결과가
-  //  유실되던 버그가 있었음 — 항목 추가 시 반드시 양쪽을 함께 수정할 것)
-  const [
-    productHuntTopItems,
-    rssItems,
-    hnItems,
-    gdeltItems,
-    githubItems,
-    githubMdItems,
-    youtubeItems,
-    githubReleaseItems,
-    changelogItems,
-    techmemeItems,
-    googleAlertsItems,
-    redditItems,
-    openRouterItems,
-    huggingFaceItems,
-    vendorAnnouncementItems,
-    blueskyItems,
-    koraiaItems,
-  ] = await Promise.all(
-    SOURCE_PLANS.map((plan) =>
-      collectWithIncrementalWindow(profile, plan, sourceStateMap)
-    )
+  const sourceResults = await Promise.all(
+    SOURCE_PLANS.map((plan) => collectWithIncrementalWindow(profile, plan, sourceStateMap))
   );
+  logSourceResults(sourceResults);
 
-  // URL 기준 중복 제거 후 합산 (P0_CURATED 소스 우선)
   const seenUrls = new Set<string>();
-  const allItems = [
-    ...productHuntTopItems,
-    ...rssItems,
-    ...vendorAnnouncementItems,
-    ...githubMdItems,
-    ...githubReleaseItems,
-    ...changelogItems,
-    ...openRouterItems,
-    ...huggingFaceItems,
-    ...youtubeItems,
-    ...techmemeItems,
-    ...googleAlertsItems,
-    ...hnItems,
-    ...gdeltItems,
-    ...githubItems,
-    ...redditItems,
-    ...blueskyItems,
-    ...koraiaItems,
-  ].filter((item) => {
-    if (seenUrls.has(item.link)) return false;
-    seenUrls.add(item.link);
-    return true;
-  });
-  console.log(
-    `[snapshot] Got ${allItems.length} items (productHuntTop=${productHuntTopItems.length}, rss=${rssItems.length}, vendorAnnounce=${vendorAnnouncementItems.length}, githubMd=${githubMdItems.length}, githubRel=${githubReleaseItems.length}, changelog=${changelogItems.length}, openrouter=${openRouterItems.length}, huggingface=${huggingFaceItems.length}, youtube=${youtubeItems.length}, techmeme=${techmemeItems.length}, googleAlerts=${googleAlertsItems.length}, hn=${hnItems.length}, gdelt=${gdeltItems.length}, github=${githubItems.length}, reddit=${redditItems.length}, bluesky=${blueskyItems.length}, koraia=${koraiaItems.length})`
-  );
+  const allItems = sourceResults
+    .flatMap((result) => result.items)
+    .filter((item) => !seenUrls.has(item.link) && seenUrls.add(item.link));
+  console.log(`[snapshot] Got ${allItems.length} unique items`);
 
   // 2~3) 키워드 추출 + 정규화 (AI 클러스터링)
   console.log("[snapshot] Step 2-3: Normalizing keywords...");
   const extractedKeywords = await normalizeKeywords(allItems, { mode });
   console.log(`[snapshot] Got ${extractedKeywords.length} normalized keywords`);
 
-  // 2-4) canonical ID 재해석: 과거 스냅샷의 keyword_aliases와 매칭되면 그 canonical ID를
-  // 재사용해, appearances 기반 evergreen 패널티(repeat_exposure_policy.ts)가 표면 텍스트
-  // 변형(띄어쓰기/표기 차이)에 의해 리셋되지 않도록 한다.
-  const aliasLookupKeys = collectAliasLookupKeys(extractedKeywords);
-  const aliasCanonicalMap = await getCanonicalKeywordIdsByAliases(aliasLookupKeys);
+  // 2-4) 지난 회차와 같은 소식이면 그때의 이름표(keyword_id)를 이어받는다. 자세한 기준은
+  // topic_identity.ts에 있다. 버전·등급·제품 단어가 다르면 새 이름표를 쓴다.
   const { resolved: normalizedKeywords, remappedCount } = resolveCanonicalKeywordIds(
     extractedKeywords,
-    aliasCanonicalMap
+    buildCanonicalIdIndex(await getRecentKeywordNames(KEYWORD_NAME_HISTORY_DAYS))
   );
   console.log(
     `[snapshot] Canonical ID resolution: ${remappedCount}/${extractedKeywords.length} keywords remapped to existing canonical IDs`
@@ -1073,43 +1239,26 @@ async function runSnapshotPipelineInternal(
   // 이전 스냅샷 rank 조회
   const snapshotId = buildSnapshotId();
   setDiagnosticSnapshot(snapshotId);
-  const prevRankMap = prevSnapshot
-    ? await getPreviousRanks(
-        prevSnapshot.snapshot_id,
-        dedupedRanked.map((r) => r.keyword.keywordId)
-      )
-    : new Map<string, number>();
+  const previousRankByTopic = indexRanksByTopic(
+    prevSnapshot ? await getTopKeywords(prevSnapshot.snapshot_id, 60) : []
+  );
+  const previousRankOf = (keyword: string) =>
+    previousRankByTopic.get(parseTopicIdentity(keyword).key) ?? null;
   const rankedWithHistory: RankedKeywordWithDelta[] = dedupedRanked.map((item) => {
-    const prevRank = prevRankMap.get(item.keyword.keywordId);
+    const prevRank = previousRankOf(item.keyword.keyword);
     return {
       ...item,
-      deltaRank: prevRank == null ? 0 : prevRank - item.rank,
-      isNew: prevRank == null,
+      deltaRank: prevRank === null ? 0 : prevRank - item.rank,
+      isNew: prevRank === null,
     };
   });
 
-  const recentTopKeywordLists = await Promise.all(
-    historySnapshots.map((snapshot) => getTopKeywords(snapshot.snapshot_id, 10))
+  const seriesHistoryOf = buildSeriesHistory(
+    await Promise.all(historySnapshots.map((snapshot) => getTopKeywords(snapshot.snapshot_id, 10)))
   );
-  const historyByKeywordId = new Map<string, RankingHistoryStats>();
-  for (const item of rankedWithHistory) {
-    let appearances = 0;
-    let previousRank: number | null = null;
-
-    for (let i = 0; i < recentTopKeywordLists.length; i++) {
-      const hit = recentTopKeywordLists[i].find(
-        (keyword) => keyword.keyword_id === item.keyword.keywordId
-      );
-      if (!hit) continue;
-      appearances += 1;
-      if (i === 0) previousRank = hit.rank;
-    }
-
-    historyByKeywordId.set(item.keyword.keywordId, {
-      appearances,
-      previousRank,
-    });
-  }
+  const historyByKeywordId = new Map<string, RankingHistoryStats>(
+    rankedWithHistory.map(({ keyword }) => [keyword.keywordId, seriesHistoryOf(keyword.keyword)])
+  );
 
   const stabilityDeltaByKeywordId = new Map<string, number>();
   const rankedWithStability = rankedWithHistory
@@ -1188,18 +1337,26 @@ async function runSnapshotPipelineInternal(
       totalBonus: MANUAL_KEYWORD_TOTAL_BONUS,
     }
   );
-  const finalRanked = manualPriority.items
-    .slice(0, rankingLimit)
-    .map((item, idx) => {
-      const nextRank = idx + 1;
-      const prevRank = prevRankMap.get(item.keyword.keywordId);
-      return {
-        ...item,
-        rank: nextRank,
-        isNew: prevRank == null,
-        deltaRank: prevRank == null ? 0 : prevRank - nextRank,
-      };
-    });
+  // 시험판·패치 소식은 순위에서 빼고 맨 뒤에 둔다. 앱, 위젯, 알림이 같은 순위를 쓴다.
+  const { ranked: rankedStories, devReleases } = separateDevReleases(
+    manualPriority.items.slice(0, rankingLimit),
+    allItems,
+    (item) => keywordLookupKeys(item).some((key) => activeManualKeywordKeySet.has(key))
+  );
+  const devReleaseIds = new Set(devReleases.map((item) => item.keyword.keywordId));
+  const finalRanked = [...rankedStories, ...devReleases].map((item, idx) => {
+    const nextRank = idx + 1;
+    const prevRank = previousRankOf(item.keyword.keyword);
+    return {
+      ...item,
+      rank: nextRank,
+      isNew: prevRank === null,
+      deltaRank:
+        prevRank === null || devReleaseIds.has(item.keyword.keywordId)
+          ? 0
+          : prevRank - nextRank,
+    };
+  });
 
   if (finalRanked.length === 0) {
     throw new Error(
@@ -1257,25 +1414,23 @@ async function runSnapshotPipelineInternal(
     next_update_at_utc: nextScheduledTime(profile.scheduleUtc).toISOString(),
   });
 
-  const detailedRanked = finalRanked.slice(0, profile.detailedKeywordLimit);
-  const lightweightRanked = finalRanked.slice(profile.detailedKeywordLimit);
-
-  // 7.5) 신규 키워드 로컬라이즈 pre-pass — Step 8/9에서 매 신규 키워드마다
-  // classifyKeywordType/batchTranslateTitles/naturalizeKeywordKo를 단건 호출하던 것을
-  // 캐시 조회 결과를 먼저 확정한 뒤 신규분만 모아 배치 1~4회 호출로 대체한다.
-  // (자세한 설계는 상단 buildNewKeywordLocalizationMap 주석 참고)
-  const cachedByKeywordId = new Map<
-    string,
-    { keyword: Keyword; sources: Source[] } | null
-  >();
-  await Promise.all(
-    detailedRanked.map(async (item) => {
-      const cached = await findCachedKeyword(item.keyword.keywordId, recentSnapshotIds);
-      cachedByKeywordId.set(item.keyword.keywordId, cached);
-    })
+  // 묶인 소식도 점수로 상위에 들었던 것은 펼쳤을 때 읽을 요약과 출처를 만든다.
+  const detailedIds = new Set(
+    [
+      ...rankedStories.slice(0, profile.detailedKeywordLimit),
+      ...manualPriority.items
+        .slice(0, profile.detailedKeywordLimit)
+        .filter((item) => devReleaseIds.has(item.keyword.keywordId)),
+    ].map((item) => item.keyword.keywordId)
   );
+  const detailedRanked = finalRanked.filter((item) => detailedIds.has(item.keyword.keywordId));
+  const lightweightRanked = finalRanked.filter((item) => !detailedIds.has(item.keyword.keywordId));
+
+  // 7.5) 소식마다 할 일을 먼저 정한다. 유료 검색을 순위 순서대로 나눠 주고, 새 키워드의 이름
+  // 번역을 한 번에 모아 부르기 위해서다.
+  const { workById, useTavily } = await planTopicWork(detailedRanked, allItems, historySnapshots, now);
   const newDetailedKeywordTexts = detailedRanked
-    .filter((item) => cachedByKeywordId.get(item.keyword.keywordId) == null)
+    .filter((item) => !workById.get(item.keyword.keywordId)?.stored)
     .map((item) => item.keyword.keyword);
   const lightweightKeywordTexts = lightweightRanked.map((item) => item.keyword.keyword);
   const localizationPrebatchMap = await buildNewKeywordLocalizationMap([
@@ -1287,22 +1442,17 @@ async function runSnapshotPipelineInternal(
   console.log(
     `[snapshot] Step 8: Processing top ${detailedRanked.length} keywords in parallel...`
   );
-  const DEFAULT_IMAGE = "/images/default-thumbnail.png";
   const kwResults = await mapWithConcurrency(
     detailedRanked,
     KEYWORD_CONCURRENCY,
     (item) => {
-      const forceExternalEnrichmentForKeyword = keywordLookupKeys(item).some(
-        (key) => activeManualKeywordKeySet.has(key)
-      );
+      const isManual = keywordLookupKeys(item).some((key) => activeManualKeywordKeySet.has(key));
       return withKeywordDiagnostics(item.keyword.keywordId, () => processKeyword(
         item,
         snapshotId,
-        DEFAULT_IMAGE,
-        profile.allowExternalEnrichmentForNewKeywords,
-        forceExternalEnrichmentForKeyword,
-        allItems,
-        cachedByKeywordId.get(item.keyword.keywordId) ?? null,
+        workById.get(item.keyword.keywordId)!,
+        profile.allowExternalEnrichmentForNewKeywords || isManual,
+        useTavily,
         localizationPrebatchMap
       ));
     }
@@ -1313,49 +1463,16 @@ async function runSnapshotPipelineInternal(
   const lightweightResults = await mapWithConcurrency(
     lightweightRanked,
     LIGHTWEIGHT_CONCURRENCY,
-    async (item) => {
-      const localizedKeyword = await ensureLocalizedKeyword(
-        item.keyword.keyword,
-        undefined,
-        undefined,
-        localizationPrebatchMap
-      );
-      await insertKeyword({
-        snapshot_id: snapshotId,
-        keyword_id: item.keyword.keywordId,
-        keyword: item.keyword.keyword,
-        keyword_ko: localizedKeyword.ko,
-        keyword_en: localizedKeyword.en,
-        rank: item.rank,
-        delta_rank: item.deltaRank,
-        is_new: item.isNew,
-        score: item.score.total,
-        score_recency: item.score.recency,
-        score_frequency: item.score.frequency,
-        score_authority: item.score.authority,
-        score_velocity: item.score.velocity,
-        score_engagement: item.score.engagement,
-        score_internal: item.score.internal,
-        summary_short: "",
-        summary_short_en: "",
-        bullets_ko: "[]",
-        bullets_en: "[]",
-        primary_type: "news",
-        top_source_title: null,
-        top_source_title_ko: null,
-        top_source_title_en: null,
-        top_source_url: null,
-        top_source_domain: null,
-        top_source_image_url: null,
-      });
-      await upsertKeywordAliases(item.keyword.keywordId, [
-        item.keyword.keyword,
-        ...item.keyword.aliases,
-        localizedKeyword.ko,
-        localizedKeyword.en,
-      ]);
-    }
+    (item) => saveKeywordWithoutDetails(item, snapshotId, localizationPrebatchMap)
   );
+
+  try {
+    await setKeywordGroup(snapshotId, [...devReleaseIds], DEV_RELEASE_GROUP_KEY);
+  } catch (error) {
+    // group_key 칸이 아직 없어도(마이그레이션 전) 순위 수집은 계속한다.
+    // 이때 시험판 소식은 묶이지 않고 목록 맨 뒤에 남는다.
+    console.warn("[snapshot] Failed to mark dev releases; run db:migrate", error);
+  }
 
   let keywordCount = 0;
   let reusedCount = 0;

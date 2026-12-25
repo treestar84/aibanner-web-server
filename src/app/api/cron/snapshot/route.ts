@@ -20,6 +20,7 @@ import {
   runTierDemotionBatch,
   runPostSurvivalPointsBatch,
 } from "@/lib/pipeline/tier-demotion";
+import { markCleanupDone, shouldRunCleanup } from "@/lib/pipeline/daily_cleanup";
 import { pruneTelemetry } from "@/lib/db/telemetry";
 
 export const runtime = "nodejs";
@@ -38,7 +39,9 @@ export async function GET(req: NextRequest) {
   }
 
   const mode = parsePipelineMode(req.nextUrl.searchParams.get("mode"));
-  const runRetention = req.nextUrl.searchParams.get("retention") === "1";
+  // 정리할 때가 됐는지는 서버가 정한다. retention=1은 수동 실행용이다.
+  const runRetention =
+    req.nextUrl.searchParams.get("retention") === "1" || (await shouldRunCleanup());
   if (!snapshotPublicationEnabled()) return runSnapshotCron(mode, runRetention);
 
   const leaseKey = `snapshot:${mode}`;
@@ -65,8 +68,8 @@ export async function GET(req: NextRequest) {
       const latest = await getLatestSnapshotWithKeywords(mode);
       const due = latestDueSlot(new Date(), resolveScheduleUtc(mode));
       if (latest && new Date(latest.updated_at_utc) >= due) {
-        const tier = await runScheduledTierDemotion(runRetention);
         const retention = await runScheduledRetention(runRetention);
+        const tier = await runScheduledTierDemotion(runRetention && retention.retentionError === null);
         const contentPublication = await publishAfterSnapshot(mode);
         return NextResponse.json({
           ok: true, skipped: "already_current", retentionExecuted: runRetention,
@@ -112,7 +115,8 @@ async function runSnapshotCron(mode: PipelineMode, runRetention: boolean, publis
   //   하루 1회만 돌리면 포인트 지급이 최대 하루 늦어진다. expert_picks의
   //   point_awarded_survival 플래그로 멱등하므로 자주 돌아도 중복 지급은 없다.
   // - tier_demotion: 30일 무활동 + 14일 경과라는 느린 규칙이라 retention과
-  //   같은 하루 1회(UTC 00:10) 패스에서만 돈다.
+  //   같은 하루 1회 패스에서만 돈다. 정리가 실패하면 다음 실행에서 다시 하므로,
+  //   하루에 두 번 강등하지 않도록 정리가 성공한 뒤에만 돈다.
   // 두 배치 모두 스냅샷 파이프라인과 독립적이므로 실패해도 크론 전체를 죽이지
   // 않고 에러만 응답에 실어 보낸다(youtube 스텝과 같은 방식).
   let postSurvivalCount: number | null = null;
@@ -124,8 +128,6 @@ async function runSnapshotCron(mode: PipelineMode, runRetention: boolean, publis
     console.error("[cron/post-survival-points]", batchErr);
   }
 
-  const tier = await runScheduledTierDemotion(runRetention);
-
   try {
     const result = await runSnapshotPipeline({ mode });
 
@@ -134,6 +136,7 @@ async function runSnapshotCron(mode: PipelineMode, runRetention: boolean, publis
     }
 
     const retention = await runScheduledRetention(runRetention);
+    const tier = await runScheduledTierDemotion(runRetention && retention.retentionError === null);
     const contentPublication = publish ? await publishAfterSnapshot(mode) : undefined;
 
     const durationMs = Date.now() - startedAt;
@@ -163,10 +166,10 @@ async function runSnapshotCron(mode: PipelineMode, runRetention: boolean, publis
   }
 }
 
-async function runScheduledTierDemotion(runRetention: boolean) {
+async function runScheduledTierDemotion(cleanupDone: boolean) {
   let tierDemotionCount: number | null = null;
   let tierDemotionError: string | null = null;
-  if (runRetention) {
+  if (cleanupDone) {
     try {
       tierDemotionCount = await runTierDemotionBatch();
     } catch (batchErr) {
@@ -184,6 +187,13 @@ async function runScheduledRetention(runRetention: boolean) {
   if (runRetention) {
     try {
       retention = await runRetentionPolicy();
+      const deletedRows = Object.entries(retention)
+        .reduce(
+          (sum, [name, value]) => sum + (name.startsWith("deleted") ? Number(value) : 0),
+          retention.expertPicks.deletedExpertPicks
+        );
+      console.log(`[cleanup] deleted ${deletedRows} expired rows`);
+      await markCleanupDone(deletedRows);
     } catch (retentionErr) {
       retentionError = String(retentionErr);
       console.error("[cron/retention]", retentionErr);

@@ -48,7 +48,9 @@ export default async function TrendsPage() {
     );
   }
 
-  const keywords = await getTopKeywords(snapshot.snapshot_id, 10);
+  const keywords = (await getTopKeywords(snapshot.snapshot_id, 10)).filter(
+    (keyword) => !keyword.group_key,
+  );
 
   return (
     <EditorialShell active="trends">

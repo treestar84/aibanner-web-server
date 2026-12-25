@@ -9,6 +9,8 @@ import {
   applySearchInterestDeltas,
   calculateStabilityDelta,
   classifyVersionKind,
+  isDevRelease,
+  separateDevReleases,
   suppressVersionFamilyDuplicates,
 } from "@/lib/pipeline/ranking_policy";
 import type { RssItem } from "@/lib/pipeline/rss";
@@ -298,4 +300,65 @@ test("applySearchInterestDeltas matches by keyword surface, matching what getSea
     0.4,
     "맵 키는 keywordId가 아니라 데이터랩에 실제로 보낸 표면형이어야 한다"
   );
+});
+
+test("isDevRelease groups pre-releases and routine GitHub versions only", () => {
+  const items = [
+    buildSource({ title: "ggml-org/llama.cpp b13683 (pre-release): b13683" }),
+    buildSource({ title: "vercel/ai ai@7.1.20: ai@7.1.20" }),
+    buildSource({ title: "huggingface/transformers v5.0.0: Release v5" }),
+    buildSource({ title: "vllm-project/vllm v5.0.0rc1 (pre-release): v5.0.0rc1" }),
+    buildSource({
+      title: "Hy4.1 flash is available",
+      link: "https://openrouter.ai/tencent/hy4.1-flash",
+      feedTitle: "OpenRouter",
+      sourceDomain: "openrouter.ai",
+    }),
+    buildSource({
+      title: "Someone patched 2.1.20",
+      link: "https://github.com/example/repo",
+      feedTitle: "GitHub",
+    }),
+  ];
+  const check = (keyword: string, matched: number[]) =>
+    isDevRelease(buildKeyword(keyword, keyword, matched), items);
+
+  assert.equal(check("ggml-org llama.cpp b13683", [0]), true);
+  assert.equal(check("Vercel AI 7.1.20", [1]), true);
+  assert.equal(check("vLLM v5.0.0rc1", [3]), true);
+  // 정식 큰 버전, GitHub 배포가 아닌 소식, 버전 이름이 없는 화제는 순위에 남는다.
+  assert.equal(check("Transformers v5.0.0", [2]), false);
+  assert.equal(check("Transformers 5.0", [2]), false);
+  assert.equal(check("Tencent Hy4.1 flash", [4]), false);
+  assert.equal(check("Repo 2.1.20", [5]), false);
+  assert.equal(check("llama.cpp", [0]), false);
+});
+
+test("the 24 December list starts with Tencent Hy4.1 flash once dev releases are grouped", () => {
+  const items = [
+    buildSource({ title: "ggml-org/llama.cpp b13683 (pre-release): b13683" }),
+    buildSource({ title: "ollama/ollama v0.40.26-rc1 (pre-release): v0.40.26" }),
+    buildSource({
+      title: "Tencent: Hy4.1 flash",
+      link: "https://openrouter.ai/tencent/hy4.1-flash",
+      feedTitle: "OpenRouter",
+      sourceDomain: "openrouter.ai",
+    }),
+  ];
+  const order = [
+    { keyword: buildKeyword("llama", "ggml-org llama.cpp b13683", [0]) },
+    { keyword: buildKeyword("ollama", "ollama v0.40.26-rc1", [1]) },
+    { keyword: buildKeyword("hy", "Tencent Hy4.1 flash", [2], "openrouter.ai") },
+  ];
+
+  const { ranked, devReleases } = separateDevReleases(order, items, () => false);
+  assert.deepEqual(ranked.map((item) => item.keyword.keywordId), ["hy"]);
+  assert.deepEqual(devReleases.map((item) => item.keyword.keywordId), ["llama", "ollama"]);
+
+  const pinned = separateDevReleases(
+    order,
+    items,
+    (item) => item.keyword.keywordId === "ollama"
+  );
+  assert.deepEqual(pinned.ranked.map((item) => item.keyword.keywordId), ["ollama", "hy"]);
 });

@@ -1,3 +1,4 @@
+import { knownPublicationTime } from "@/lib/pipeline/source_publication_time";
 import { searchResourceGuardsEnabled } from "@/lib/deferred-rollout";
 import {
   guardedSearch,
@@ -185,7 +186,7 @@ export async function GET(req: NextRequest) {
             title: translatedFallbackTitles[titleCursor++] ?? s.title,
             url: s.url,
             source: s.domain,
-            publishedAt: s.publishedAt,
+            publishedAt: knownPublicationTime(s.publishedAt),
             snippet: s.snippet ?? "",
             imageUrl: s.imageUrl ?? "",
           })),

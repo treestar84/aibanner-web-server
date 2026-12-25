@@ -9,6 +9,13 @@ interface TavilyKeyState {
   readonly failureCount: number;
 }
 
+export type SearchTimeRange = "day" | "week" | "month";
+
+/** 정상 응답이지만 결과가 없는 것(ok + 빈 배열)과, 호출 자체가 실패한 것을 구분한다. */
+export type TavilySearchResponse =
+  | { readonly status: "ok"; readonly results: readonly TavilySearchResult[] }
+  | { readonly status: "failed" };
+
 interface TavilySearchResult {
   readonly title: string;
   readonly url: string;
@@ -79,13 +86,17 @@ export function classifyTavilyFailure(error: unknown): TavilyFailureKind {
 
 export async function fetchTavilySearch(
   query: string,
-  options: { readonly maxResults: number; readonly timeRange: "day" | "week" | "month" },
+  options: {
+    readonly maxResults: number;
+    readonly timeRange: SearchTimeRange;
+    readonly includeDomains?: readonly string[];
+  },
   cooldown: { readonly maxKeyAttempts: number; readonly rateLimitMinutes: number; readonly quotaHours: number }
-): Promise<readonly TavilySearchResult[]> {
+): Promise<TavilySearchResponse> {
   const attempts = getTavilyKeyAttempts(cooldown.maxKeyAttempts);
   if (attempts.length === 0) {
     recordDiagnostic("search_tavily", "skipped");
-    return [];
+    return { status: "failed" };
   }
 
   for (const { apiKey, client } of attempts) {
@@ -96,11 +107,12 @@ export async function fetchTavilySearch(
         maxResults: options.maxResults,
         timeRange: options.timeRange,
         includeImages: false,
+        ...(options.includeDomains ? { includeDomains: [...options.includeDomains] } : {}),
       });
       recordDiagnostic("search_tavily", res.results.length ? "ok" : "empty", {
         requestCount: 1, outputCount: res.results.length, durationMs: Date.now() - diagnosticStarted,
       });
-      return res.results;
+      return { status: "ok", results: res.results };
     } catch (error) {
       const failureKind = classifyTavilyFailure(error);
       recordDiagnostic("search_tavily", failureKind === "other" ? diagnosticFailure(error) : failureKind, {
@@ -108,7 +120,7 @@ export async function fetchTavilySearch(
       });
       if (failureKind !== "quota" && failureKind !== "rate_limit") {
         console.warn(`[tavily] Search failed for query "${query}": ${errorMessage(error)}`);
-        return [];
+        return { status: "failed" };
       }
 
       markTavilyKeyFailure(apiKey, failureKind, cooldown);
@@ -119,7 +131,7 @@ export async function fetchTavilySearch(
   }
 
   console.warn(`[tavily] All available Tavily keys failed for query "${query}".`);
-  return [];
+  return { status: "failed" };
 }
 
 function splitEnvList(value: string | undefined): string[] {

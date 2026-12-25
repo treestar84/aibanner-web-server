@@ -13,6 +13,7 @@ import {
   type Keyword,
   type Source,
 } from "@/lib/db/queries";
+import { splitTrendGroups } from "@/lib/api/trend_groups";
 import { filterActiveSnapshotKeywords } from "@/lib/manual-keywords";
 import {
   isTop20LightweightGuardEnabled,
@@ -79,7 +80,7 @@ export async function getRealtimeTrends(input: RealtimeTrendsInput) {
         activeManualKeywordIds
       );
       const visibleKeywords = selectTopTrendDisplayKeywords(
-        activeKeywords,
+        splitTrendGroups(activeKeywords, input.limit).ranked,
         input.limit,
         isTop20LightweightGuardEnabled()
       );

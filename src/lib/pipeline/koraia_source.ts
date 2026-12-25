@@ -44,29 +44,24 @@ export async function collectKoraiaItems(
   fetcher: typeof safeFetchBytes = safeFetchBytes,
   now = new Date()
 ): Promise<RssItem[]> {
-  try {
-    const cutoff = new Date(now.getTime() - windowHours * 3_600_000);
-    const page = await fetcher(PAGE_URL, { maxBytes: 128 * 1024, timeoutMs: 8000, contentTypes: ["text/html"] });
-    const html = page.bytes.toString("utf8");
-    const origin = html.match(/SUPABASE_URL\s*=\s*['"]([^'"]+)['"]/)?.[1];
-    const key = html.match(/SUPABASE_ANON_KEY\s*=\s*['"](sb_publishable_[A-Za-z0-9_-]+)['"]/)?.[1];
-    if (origin !== API_ORIGIN || !key) throw new Error("KORAIA public API configuration changed");
-    const endpoint = new URL("/rest/v1/ai_info", API_ORIGIN);
-    endpoint.search = new URLSearchParams({
-      select: "id,title,url,created_at",
-      order: "created_at.desc,id.desc",
-      created_at: `gte.${cutoff.toISOString()}`,
-      limit: String(MAX_ITEMS),
-    }).toString();
-    const response = await fetcher(endpoint.href, {
-      headers: { apikey: key }, maxBytes: 1024 * 1024, timeoutMs: 8000,
-      contentTypes: ["application/json"],
-    });
-    const items = parseKoraiaItems(JSON.parse(response.bytes.toString("utf8")), cutoff, now);
-    console.log(`[koraia] Collected ${items.length} keyword-boost items (cap=${MAX_ITEMS})`);
-    return items;
-  } catch (error) {
-    console.warn(`[koraia] Collection skipped: ${(error as Error).message}`);
-    return [];
-  }
+  const cutoff = new Date(now.getTime() - windowHours * 3_600_000);
+  const page = await fetcher(PAGE_URL, { maxBytes: 128 * 1024, timeoutMs: 8000, contentTypes: ["text/html"] });
+  const html = page.bytes.toString("utf8");
+  const origin = html.match(/SUPABASE_URL\s*=\s*['"]([^'"]+)['"]/)?.[1];
+  const key = html.match(/SUPABASE_ANON_KEY\s*=\s*['"](sb_publishable_[A-Za-z0-9_-]+)['"]/)?.[1];
+  if (origin !== API_ORIGIN || !key) throw new Error("KORAIA public API configuration changed");
+  const endpoint = new URL("/rest/v1/ai_info", API_ORIGIN);
+  endpoint.search = new URLSearchParams({
+    select: "id,title,url,created_at",
+    order: "created_at.desc,id.desc",
+    created_at: `gte.${cutoff.toISOString()}`,
+    limit: String(MAX_ITEMS),
+  }).toString();
+  const response = await fetcher(endpoint.href, {
+    headers: { apikey: key }, maxBytes: 1024 * 1024, timeoutMs: 8000,
+    contentTypes: ["application/json"],
+  });
+  const items = parseKoraiaItems(JSON.parse(response.bytes.toString("utf8")), cutoff, now);
+  console.log(`[koraia] Collected ${items.length} keyword-boost items (cap=${MAX_ITEMS})`);
+  return items;
 }

@@ -99,8 +99,8 @@ test("mixed normalization sends only regular titles to the LLM and preserves mat
   }
 });
 
-test("both official RSS feeds are explicitly configured for keyword boosts", () => {
-  for (const [url, source] of [["https://fiv.co.kr/feed.xml", "fiv"], ["https://www.promppy.com/rss.xml", "promppy"]]) {
+test("the live boost RSS feed is explicitly configured for keyword boosts", () => {
+  for (const [url, source] of [["https://fiv.co.kr/feed.xml", "fiv"]]) {
     assert.equal(RSS_FEEDS.find((feed) => feed.url === url)?.keywordBoostSource, source);
   }
 });

@@ -1,7 +1,7 @@
 import type { NormalizedKeyword } from "./keywords";
 import type { RssItem } from "./rss";
 import { classifySourceCategory } from "./source_category";
-import { SNIPPET_MAX_CHARS } from "./snippet_policy";
+import { AI_EXCERPT_MAX_CHARS, SNIPPET_MAX_CHARS } from "./snippet_policy";
 import type { TavilySource } from "./tavily";
 import { isAllowedEvidence, isKeywordBoostOnly } from "./keyword_boost_policy";
 
@@ -12,12 +12,16 @@ export interface EventContextArticle {
   readonly url: string;
   readonly domain: string;
   readonly snippet: string;
+  /** 요약을 쓸 때만 보는 긴 발췌. 화면에 내보내거나 저장하지 않는다. */
+  readonly excerpt: string;
   readonly publishedAt: string | null;
   readonly tier: string;
 }
 
 export interface EventContext {
   readonly keyword: string;
+  /** 같은 소식을 가리키는 다른 표기. 검색 결과를 고를 때 쓴다. */
+  readonly aliases: readonly string[];
   readonly articles: readonly EventContextArticle[];
 }
 
@@ -36,7 +40,7 @@ function tierOrder(tier: string): number {
   }
 }
 
-function normalizeUrlKey(url: string): string {
+export function normalizeUrlKey(url: string): string {
   try {
     const parsed = new URL(url);
     parsed.hash = "";
@@ -66,13 +70,14 @@ export function buildEventContext(
       url: item.link,
       domain: item.sourceDomain,
       snippet: (item.summary ?? "").slice(0, SNIPPET_MAX_CHARS),
+      excerpt: (item.summary ?? "").slice(0, AI_EXCERPT_MAX_CHARS),
       publishedAt: item.publishedAt ? item.publishedAt.toISOString() : null,
       tier: item.tier,
     });
     if (articles.length >= MAX_EVENT_CONTEXT_ARTICLES) break;
   }
 
-  return { keyword: keyword.keyword, articles };
+  return { keyword: keyword.keyword, aliases: keyword.aliases, articles };
 }
 
 export function toOriginSources(context: EventContext): TavilySource[] {
@@ -86,6 +91,7 @@ export function toOriginSources(context: EventContext): TavilySource[] {
     };
     return {
       ...base,
+      excerpt: article.excerpt,
       imageUrl: null,
       type: classifySourceCategory(base),
       provider: "origin" as const,

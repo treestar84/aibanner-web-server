@@ -13,6 +13,7 @@ import {
   isTop20LightweightGuardEnabled,
   selectTopTrendDisplayKeywords,
 } from "@/lib/api/top_trends_display_quality";
+import { splitTrendGroups } from "@/lib/api/trend_groups";
 import { filterActiveSnapshotKeywords } from "@/lib/manual-keywords";
 
 export const runtime = "nodejs";
@@ -45,63 +46,69 @@ export async function GET(req: NextRequest) {
       keywords,
       activeManualKeywordIds
     );
+    const { ranked, groups } = splitTrendGroups(activeKeywords, limit);
     const visibleKeywords = selectTopTrendDisplayKeywords(
-      activeKeywords,
+      ranked,
       limit,
       isTop20LightweightGuardEnabled()
     );
+    const toItem = (kw: (typeof keywords)[number]) => {
+      const localizedKeyword = lang === "en"
+        ? (kw.keyword_en || kw.keyword)
+        : (kw.keyword_ko || kw.keyword);
+      const localizedTopTitle = lang === "en"
+        ? (kw.top_source_title_en || kw.top_source_title)
+        : (kw.top_source_title_ko || kw.top_source_title);
+
+      return {
+        primaryType: normalizePrimaryType(kw.primary_type, {
+          type: kw.primary_type,
+          domain: kw.top_source_domain,
+          url: kw.top_source_url,
+          title: localizedTopTitle,
+        }),
+        id: kw.keyword_id,
+        rank: kw.rank,
+        keyword: localizedKeyword,
+        deltaRank: kw.delta_rank,
+        isNew: kw.is_new,
+        score: kw.score,
+        scoreBreakdown: {
+          recency: kw.score_recency,
+          frequency: kw.score_frequency,
+          authority: kw.score_authority,
+          velocity: kw.score_velocity,
+          engagement: kw.score_engagement ?? 0,
+          internal: kw.score_internal,
+        },
+        summaryShort: lang === "en" ? kw.summary_short_en || kw.summary_short : kw.summary_short,
+        topSource: kw.top_source_url
+          ? {
+              title: localizedTopTitle,
+              url: kw.top_source_url,
+              source: kw.top_source_domain,
+              snippet: null,
+              imageUrl: kw.top_source_image_url ?? "/images/default-thumbnail.png",
+            }
+          : null,
+        // Phase 3 §5.2.6: SNS·검색 deeplink 4종 (keyword detail 응답과 동일 shape)
+        deeplinks: buildSnsDeeplinks(localizedKeyword),
+      };
+    };
 
     return NextResponse.json(
       {
         mode: snapshot.pipeline_mode,
-        freshness: buildFreshness(snapshot.updated_at_utc),
+        freshness: buildFreshness(snapshot.updated_at_utc, snapshot.next_update_at_utc),
         snapshotId: snapshot.snapshot_id,
         updatedAt: snapshot.updated_at_utc,
         nextUpdateAt: snapshot.next_update_at_utc,
         minSupportedVersion: getMinSupportedVersion(),
-        items: visibleKeywords.map((kw) => {
-          const localizedKeyword = lang === "en"
-            ? (kw.keyword_en || kw.keyword)
-            : (kw.keyword_ko || kw.keyword);
-          const localizedTopTitle = lang === "en"
-            ? (kw.top_source_title_en || kw.top_source_title)
-            : (kw.top_source_title_ko || kw.top_source_title);
-
-          return {
-            primaryType: normalizePrimaryType(kw.primary_type, {
-              type: kw.primary_type,
-              domain: kw.top_source_domain,
-              url: kw.top_source_url,
-              title: localizedTopTitle,
-            }),
-            id: kw.keyword_id,
-            rank: kw.rank,
-            keyword: localizedKeyword,
-            deltaRank: kw.delta_rank,
-            isNew: kw.is_new,
-            score: kw.score,
-            scoreBreakdown: {
-              recency: kw.score_recency,
-              frequency: kw.score_frequency,
-              authority: kw.score_authority,
-              velocity: kw.score_velocity,
-              engagement: kw.score_engagement ?? 0,
-              internal: kw.score_internal,
-            },
-            summaryShort: lang === "en" ? kw.summary_short_en || kw.summary_short : kw.summary_short,
-            topSource: kw.top_source_url
-              ? {
-                  title: localizedTopTitle,
-                  url: kw.top_source_url,
-                  source: kw.top_source_domain,
-                  snippet: null,
-                  imageUrl: kw.top_source_image_url ?? "/images/default-thumbnail.png",
-                }
-              : null,
-            // Phase 3 §5.2.6: SNS·검색 deeplink 4종 (keyword detail 응답과 동일 shape)
-            deeplinks: buildSnsDeeplinks(localizedKeyword),
-          };
-        }),
+        items: visibleKeywords.map(toItem),
+        groups: groups.map(({ groupKey, items }) => ({
+          groupKey,
+          items: items.map(toItem),
+        })),
       },
       {
         headers: {

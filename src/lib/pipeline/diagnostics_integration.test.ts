@@ -7,13 +7,17 @@ import { fetchTopSourceFullTexts } from "./jina_reader";
 import { collectNaverSources } from "./naver_search";
 import { exaSearch } from "./exa_source";
 import { filterByEventRelevance } from "./event_relevance_gate";
-import { generateSummaries } from "./summarize";
+import { writeTopicSummary } from "./topic_summary";
 import type { TavilySource } from "./tavily";
 
 function restoreEnv(key: string, value: string | undefined) {
   if (value === undefined) delete process.env[key];
   else process.env[key] = value;
 }
+const writeSummary = () => writeTopicSummary({
+  keyword: "Test", articles: [{ title: "Test model", text: "same text", domain: "example.com", publishedAt: null }],
+  background: [], fullTexts: [],
+});
 const source: TavilySource = { title: "Test model", url: "https://example.com/article", domain: "example.com", snippet: "same text", imageUrl: null, publishedAt: null, type: "news" };
 
 async function observed<T>(enabled: boolean, work: () => Promise<T>, lines: string[] = []) {
@@ -56,7 +60,7 @@ test("fulltext instrumentation preserves order, cutoff and two fetches off/on", 
       results.push(await observed(enabled, () => fetchTopSourceFullTexts([
         source, { ...source, url: "https://example.com/short" },
         { ...source, url: "https://youtube.com/watch?v=a", domain: "youtube.com" },
-      ], 2)));
+      ], 2, async () => null)));
       assert.equal(calls, 2);
     }
     assert.deepEqual(results[0], results[1]);
@@ -128,7 +132,7 @@ test("AI instrumentation preserves relevance fail-open and summaries without ext
   process.env.OPENAI_API_KEY = "unit-test-key";
   const candidates = [source, { ...source, url: "https://example.com/second" }];
   try {
-    for (const content of ['{"0":8,"1":2}', '{"0":8}', "not JSON", '{"summary":"same summary","bullets":["#same"]}']) {
+    for (const content of ['{"0":8,"1":2}', '{"0":8}', "not JSON", '{"summary_ko":"same summary","summary_en":"same","tags_ko":["same"],"tags_en":[]}']) {
       const results = [];
       const counts = [];
       for (const enabled of [false, true]) {
@@ -138,7 +142,7 @@ test("AI instrumentation preserves relevance fail-open and summaries without ext
           return { choices: [{ message: { content } }] };
         }) as unknown as typeof originalPost;
         const result = content.includes("summary")
-          ? await observed(enabled, () => generateSummaries("Test", candidates))
+          ? await observed(enabled, writeSummary)
           : await observed(enabled, () => filterByEventRelevance("Test", "same event", candidates));
         results.push(result);
         counts.push(calls);
@@ -160,7 +164,7 @@ test("summary fallback is preserved when the provider rejects with diagnostics o
   try {
     const results = [];
     OpenAI.prototype.post = (async () => { throw new Error("mock provider failed"); }) as unknown as typeof originalPost;
-    for (const enabled of [false, true]) results.push(await observed(enabled, () => generateSummaries("Test", [source])));
+    for (const enabled of [false, true]) results.push(await observed(enabled, writeSummary));
     assert.deepEqual(results[0], results[1]);
   } finally {
     OpenAI.prototype.post = originalPost;

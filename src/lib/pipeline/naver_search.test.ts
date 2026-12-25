@@ -18,7 +18,8 @@ test("stripNaverHtml removes highlight tags and decodes common entities", () => 
   );
 });
 
-test("parseNaverPublishedAt handles news pubDate and blog postdate", () => {
+test("parseNaverPublishedAt preserves news time and leaves date-only blogs undated", (t) => {
+  t.mock.method(Date, "now", () => Date.parse("2026-04-20T02:00:00Z"));
   assert.equal(
     parseNaverPublishedAt({
       pubDate: "Mon, 20 Apr 2026 09:30:00 +0900",
@@ -29,7 +30,7 @@ test("parseNaverPublishedAt handles news pubDate and blog postdate", () => {
     parseNaverPublishedAt({
       postdate: "20260420",
     }),
-    "2026-04-20T00:00:00.000Z"
+    null
   );
 });
 

@@ -8,6 +8,7 @@ import {
   getKeywordSparkline,
 } from "@/lib/db/queries";
 import { isManualKeywordId } from "@/lib/manual-keywords";
+import { isOfficialSource } from "@/lib/pipeline/official_sites";
 import { classifySourceCategory } from "@/lib/pipeline/source_category";
 import { buildSnsDeeplinks } from "@/lib/pipeline/sns_deeplinks";
 import type { PipelineMode } from "@/lib/pipeline/mode";
@@ -100,6 +101,7 @@ export async function GET(
           publishedAt: s.published_at_utc,
           snippet: s.snippet ?? "",
           imageUrl: s.image_url,
+          isOfficial: isOfficialSource(s.url, keyword),
         })),
     })).filter((g) => g.items.length > 0);
 
@@ -139,7 +141,8 @@ export async function GET(
         bullets,
         sources: grouped,
         deeplinks,
-        rank: keyword.rank,
+        // 순위 밖에 묶인 소식은 순위를 말하지 않는다.
+        rank: keyword.group_key ? 0 : keyword.rank,
         deltaRank: keyword.delta_rank,
         sparkline,
         notice:

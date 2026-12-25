@@ -3,6 +3,7 @@ import { collectNaverSources } from "./naver_search";
 import {
   fetchTavilySearch,
   parsePositiveIntEnv,
+  type SearchTimeRange,
 } from "./tavily_client_pool";
 export {
   classifyTavilyFailure,
@@ -17,9 +18,10 @@ export { scoreSourcePriority } from "./tavily_source_selection";
 import { toOriginSources, type EventContext } from "./event_context";
 import { buildSearchQueryPlanViaLlm } from "./search_query_plan";
 import { filterByEventRelevance } from "./event_relevance_gate";
-import { SNIPPET_MAX_CHARS } from "./snippet_policy";
+import { AI_EXCERPT_MAX_CHARS, SNIPPET_MAX_CHARS } from "./snippet_policy";
 import { exaSearch, isExaEnabled } from "./exa_source";
-import { recordDiagnostic, diagnosticFailure } from "./diagnostics";
+import { recordDiagnostic } from "./diagnostics";
+import { FULL_SEARCH, type SearchPlan } from "./search_budget";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -34,6 +36,8 @@ export interface TavilySource {
   publishedAt: string | null;
   type: SourceType;
   provider?: "tavily" | "naver" | "origin" | "exa";
+  /** 요약을 쓸 때만 보는 긴 발췌. 화면에 내보내거나 저장하지 않는다. */
+  excerpt?: string;
 }
 
 // ─── Client / API key pool ───────────────────────────────────────────────────
@@ -64,12 +68,22 @@ const TAVILY_DATA_RESULTS = parsePositiveIntEnv(
   1,
   12
 );
-const TAVILY_BROAD_RESULTS = parsePositiveIntEnv(
-  process.env.TAVILY_BROAD_RESULTS,
-  8,
-  1,
-  16
-);
+// 검색 한 번의 요금은 결과 수와 상관없이 1이다. 한 번에 받을 수 있는 최대인 20건을 받는다.
+const RESULTS_PER_SEARCH = 20;
+const COMMUNITY_AND_DATA_DOMAINS = [
+  "reddit.com",
+  "threads.net",
+  "x.com",
+  "dev.to",
+  "news.ycombinator.com",
+  "lobste.rs",
+  "clien.net",
+  "velog.io",
+  "youtube.com",
+  "arxiv.org",
+  "github.com",
+  "huggingface.co",
+];
 const TAVILY_MAX_KEY_ATTEMPTS = parsePositiveIntEnv(
   process.env.TAVILY_MAX_KEY_ATTEMPTS,
   2,
@@ -89,53 +103,48 @@ const TAVILY_QUOTA_COOLDOWN_HOURS = parsePositiveIntEnv(
   744
 );
 
-async function fetchByQuery(
-  query: string,
-  typeHint: SourceType,
-  options: { maxResults: number; timeRange: "day" | "week" | "month" }
-): Promise<TavilySource[]> {
-  let results: readonly { title: string; url: string; content?: string; publishedDate?: string }[] = [];
-  try {
-    results = await fetchTavilySearch(query, options, {
-      maxKeyAttempts: TAVILY_MAX_KEY_ATTEMPTS,
-      rateLimitMinutes: TAVILY_RATE_LIMIT_COOLDOWN_MINUTES,
-      quotaHours: TAVILY_QUOTA_COOLDOWN_HOURS,
-    });
-  } catch (error) {
-    recordDiagnostic("search_dispatch", diagnosticFailure(error));
-    results = [];
-  }
+interface SearchRequest {
+  readonly query: string;
+  readonly typeHint: SourceType;
+  readonly timeRange: SearchTimeRange;
+  readonly includeDomains?: readonly string[];
+}
 
-  // Tavily가 실패하거나 빈 결과를 반환하면 Exa로 폴백한다(키가 설정된 경우에만).
-  if (results.length === 0 && isExaEnabled()) {
-    console.warn(`[tavily] falling back to exa for query bucket=${typeHint}`);
-    const exaResults = await exaSearch(query, {
-      maxResults: options.maxResults,
-      timeRange: options.timeRange,
-    });
-    recordDiagnostic("search_fallback", "fallback", { outputCount: exaResults.length });
-    return exaResults.map((result) => ({
-      title: result.title,
-      url: result.url,
-      domain: extractDomain(result.url),
-      snippet: (result.content ?? "").slice(0, SNIPPET_MAX_CHARS),
-      imageUrl: null,
-      publishedAt: result.publishedDate ?? null,
-      type: typeHint,
-      provider: "exa",
-    }));
-  }
-
-  return results.map((result) => ({
+async function fetchByQuery(request: SearchRequest, useTavily: boolean): Promise<TavilySource[]> {
+  const options = {
+    maxResults: RESULTS_PER_SEARCH,
+    timeRange: request.timeRange,
+    includeDomains: request.includeDomains,
+  };
+  const toSource = (
+    result: { title: string; url: string; content?: string; publishedDate?: string | null },
+    provider: "tavily" | "exa"
+  ): TavilySource => ({
     title: result.title,
     url: result.url,
     domain: extractDomain(result.url),
     snippet: (result.content ?? "").slice(0, SNIPPET_MAX_CHARS),
+    excerpt: (result.content ?? "").slice(0, AI_EXCERPT_MAX_CHARS),
     imageUrl: null,
     publishedAt: result.publishedDate ?? null,
-    type: typeHint,
-    provider: "tavily",
-  }));
+    type: request.typeHint,
+    provider,
+  });
+
+  if (useTavily) {
+    const response = await fetchTavilySearch(request.query, options, {
+      maxKeyAttempts: TAVILY_MAX_KEY_ATTEMPTS,
+      rateLimitMinutes: TAVILY_RATE_LIMIT_COOLDOWN_MINUTES,
+      quotaHours: TAVILY_QUOTA_COOLDOWN_HOURS,
+    });
+    // 정상으로 돌아온 "결과 없음"은 다시 찾지 않는다. 다른 곳에 또 물어봐도 요금만 든다.
+    if (response.status === "ok") return response.results.map((result) => toSource(result, "tavily"));
+  }
+
+  if (!isExaEnabled()) return [];
+  const exaResults = await exaSearch(request.query, options);
+  recordDiagnostic("search_fallback", "fallback", { outputCount: exaResults.length });
+  return exaResults.map((result) => toSource(result, "exa"));
 }
 
 function normalizeUrlKey(url: string): string {
@@ -185,75 +194,50 @@ function exactMatchKeyword(keyword: string): string {
   return `"${trimmed}"`;
 }
 
+export interface CollectSourcesOptions {
+  /** 이 키워드에 쓸 유료 검색. 한 가지에 1회씩, 많아야 2회다. */
+  readonly plan?: SearchPlan;
+  /** 이번 달 Tavily 한도가 남아 있는지. 없으면 바로 대체 검색을 쓴다. */
+  readonly useTavily?: boolean;
+}
+
 export async function collectSources(
   keyword: string,
-  eventContext?: EventContext
+  eventContext?: EventContext,
+  { plan: searchPlan = FULL_SEARCH, useTavily = true }: CollectSourcesOptions = {}
 ): Promise<Record<SourceType, TavilySource[]>> {
   const exact = exactMatchKeyword(keyword);
-  const plan = eventContext
-    ? await buildSearchQueryPlanViaLlm(keyword, eventContext.articles)
-    : null;
-  const contextual =
+  const willSearch = searchPlan.broad || searchPlan.community;
+  const plan =
+    eventContext && willSearch
+      ? await buildSearchQueryPlanViaLlm(keyword, eventContext.articles)
+      : null;
+  const query =
     plan && plan.disambiguationTerms.length > 0
       ? `${exact} ${plan.disambiguationTerms.join(" ")}`
       : exact;
 
-  const newsQuery = `${contextual} (news OR blog OR analysis OR article OR interview)`;
-  const socialQuery = `${contextual} (site:threads.net OR site:reddit.com OR site:dev.to OR site:x.com OR site:twitter.com OR site:facebook.com OR site:clien.net)`;
-  const dataQuery = `${exact} (site:youtube.com OR site:youtu.be OR site:docs.google.com OR site:drive.google.com OR site:arxiv.org OR site:openreview.net OR filetype:pdf OR dataset OR research paper OR benchmark)`;
-  const broadQuery = contextual;
-
-  // 뉴스는 최근 1일 우선 수집 후, 부족하면 week로 보충
-  const [naverSources, newsDay, socialWeek, dataSeed, broadSeed] = await Promise.all([
+  const [naverSources, broad, community] = await Promise.all([
     collectNaverSources(keyword),
-    fetchByQuery(newsQuery, "news", {
-      maxResults: TAVILY_NEWS_RESULTS,
-      timeRange: "day",
-    }),
-    fetchByQuery(socialQuery, "social", {
-      maxResults: TAVILY_SOCIAL_RESULTS,
-      timeRange: "week",
-    }),
-    fetchByQuery(dataQuery, "data", {
-      maxResults: TAVILY_DATA_RESULTS,
-      timeRange: "month",
-    }),
-    fetchByQuery(broadQuery, "news", {
-      maxResults: TAVILY_BROAD_RESULTS,
-      timeRange: "week",
-    }),
+    searchPlan.broad
+      ? fetchByQuery({ query, typeHint: "news", timeRange: "week" }, useTavily)
+      : Promise.resolve([]),
+    searchPlan.community
+      ? fetchByQuery(
+          { query, typeHint: "social", timeRange: "month", includeDomains: COMMUNITY_AND_DATA_DOMAINS },
+          useTavily
+        )
+      : Promise.resolve([]),
   ]);
-
-  // day 결과가 부족하면 week로 보충
-  let newsSeed = newsDay;
-  if (newsDay.length < TAVILY_NEWS_RESULTS) {
-    const newsWeek = await fetchByQuery(newsQuery, "news", {
-      maxResults: TAVILY_NEWS_RESULTS,
-      timeRange: "week",
-    });
-    newsSeed = dedupeByUrl([...newsDay, ...newsWeek]).slice(0, TAVILY_NEWS_RESULTS);
-  }
-
-  // week 결과가 부족하면 month로 보충
-  let socialSeed = socialWeek;
-  if (socialWeek.length < TAVILY_SOCIAL_RESULTS / 2) {
-    const socialMonth = await fetchByQuery(socialQuery, "social", {
-      maxResults: TAVILY_SOCIAL_RESULTS,
-      timeRange: "month",
-    });
-    socialSeed = dedupeByUrl([...socialWeek, ...socialMonth]).slice(0, TAVILY_SOCIAL_RESULTS);
-  }
 
   const merged = dedupeByUrl([
     ...naverSources.news,
     ...naverSources.social,
     ...naverSources.data,
-    ...newsSeed,
-    ...socialSeed,
-    ...dataSeed,
-    ...broadSeed,
+    ...broad,
+    ...community,
   ]);
-  const relevant = filterRelevantSources(merged, keyword);
+  const relevant = filterRelevantSources(merged, keyword, eventContext?.aliases);
   recordDiagnostic("lexical_relevance", "ok", {
     inputCount: merged.length, outputCount: relevant.length, droppedCount: merged.length - relevant.length,
   });
@@ -272,6 +256,21 @@ export async function collectSources(
   const ordered = dedupeByUrl([...originSources, ...gated]);
   recordDiagnostic("source_merge", "ok", { inputCount: originSources.length + gated.length, outputCount: ordered.length, duplicateUrls: originSources.length + gated.length - ordered.length, originCount: originSources.length });
 
+  return groupByCategory(ordered);
+}
+
+/**
+ * 이미 조사한 소식에 새 원본 기사를 더한다. 검색을 다시 하지 않으므로 요금이 없다.
+ * 새 기사가 앞에 오고, 자리가 모자라면 오래된 자료부터 빠진다.
+ */
+export function mergeOriginSources(
+  eventContext: EventContext,
+  stored: readonly TavilySource[]
+): Record<SourceType, TavilySource[]> {
+  return groupByCategory(dedupeByUrl([...toOriginSources(eventContext), ...stored]));
+}
+
+function groupByCategory(sources: readonly TavilySource[]): Record<SourceType, TavilySource[]> {
   const limits: Record<SourceType, number> = {
     news: TAVILY_NEWS_RESULTS,
     social: TAVILY_SOCIAL_RESULTS,
@@ -283,7 +282,7 @@ export async function collectSources(
     data: [],
   };
 
-  for (const source of ordered) {
+  for (const source of sources) {
     const category = classifySourceCategory(source);
     if (buckets[category].length >= limits[category]) continue;
     buckets[category].push({

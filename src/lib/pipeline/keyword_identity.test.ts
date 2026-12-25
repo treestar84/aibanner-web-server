@@ -5,9 +5,11 @@ import {
   normalizeAliasKey,
   compactAliasKey,
   buildAliasLookupKeys,
-  collectAliasLookupKeys,
+  buildCanonicalIdIndex,
   resolveCanonicalKeywordIds,
+  type KeywordNameRecord,
 } from "@/lib/pipeline/keyword_identity";
+import { buildKeywordId } from "@/lib/pipeline/keyword_slug";
 import type { NormalizedKeyword } from "@/lib/pipeline/keywords";
 
 function makeKeyword(overrides: Partial<NormalizedKeyword>): NormalizedKeyword {
@@ -48,93 +50,83 @@ test("buildAliasLookupKeys drops keys shorter than 2 chars", () => {
   assert.deepEqual(buildAliasLookupKeys("a"), []);
 });
 
-test("collectAliasLookupKeys gathers keys from keyword text and its aliases", () => {
-  const keywords = [
-    makeKeyword({ keyword: "Gemini CLI", aliases: ["제미나이 CLI"] }),
-    makeKeyword({ keywordId: "kw_2", keyword: "바이브 코딩", aliases: [] }),
+const today = (keyword: string): NormalizedKeyword =>
+  makeKeyword({ keywordId: buildKeywordId(keyword), keyword });
+
+const seen = (keyword_id: string, keyword: string, last_seen_at = "2026-12-20T00:00:00Z"): KeywordNameRecord => ({
+  keyword_id,
+  keyword,
+  last_seen_at,
+});
+
+function resolveIds(names: readonly string[], history: readonly KeywordNameRecord[]): string[] {
+  const { resolved } = resolveCanonicalKeywordIds(names.map(today), buildCanonicalIdIndex(history));
+  return resolved.map((keyword) => keyword.keywordId);
+}
+
+test("표기만 달라진 소식은 지난 이름표를 이어받는다", () => {
+  const id = buildKeywordId("Claude Code Skills");
+  for (const name of ["클로드 코드 스킬", "claude-code skills", "Anthropic Claude Code Skills"]) {
+    assert.deepEqual(resolveIds([name], [seen(id, "Claude Code Skills")]), [id], name);
+  }
+});
+
+test("버전, 등급, 제품 단어가 다르면 새 이름표를 쓴다", () => {
+  const history = [
+    seen(buildKeywordId("Claude Opus 5.5"), "Claude Opus 5.5"),
+    seen(buildKeywordId("Gemini Live"), "Gemini Live"),
+    seen(buildKeywordId("DeepSeek"), "DeepSeek"),
   ];
-  const keys = collectAliasLookupKeys(keywords);
-  assert.equal(keys.includes("gemini cli"), true);
-  assert.equal(keys.includes("제미나이 cli"), true);
-  assert.equal(keys.includes("바이브 코딩"), true);
-  assert.equal(keys.includes("바이브코딩"), true);
+  const names = ["Claude Opus 5.6", "Claude Sonnet 5.5", "Gemini Robotics", "DeepSeek Harness"];
+  assert.deepEqual(resolveIds(names, history), names.map(buildKeywordId));
 });
 
-test("resolveCanonicalKeywordIds remaps a keyword whose alias matches an existing canonical ID", () => {
-  const keywords = [makeKeyword({ keywordId: "kw_today_hash", keyword: "바이브코딩" })];
-  const aliasMap = new Map([["바이브코딩", "kw_20260615_vibecoding"]]);
-
-  const { resolved, remappedCount } = resolveCanonicalKeywordIds(keywords, aliasMap);
-
-  assert.equal(remappedCount, 1);
-  assert.equal(resolved[0].keywordId, "kw_20260615_vibecoding");
-  assert.equal(resolved[0].keyword, "바이브코딩");
-});
-
-test("resolveCanonicalKeywordIds leaves a brand-new keyword's slug ID untouched", () => {
-  const keywords = [makeKeyword({ keywordId: "kw_brand_new", keyword: "Some New Tool" })];
-
-  const { resolved, remappedCount } = resolveCanonicalKeywordIds(keywords, new Map());
-
-  assert.equal(remappedCount, 0);
-  assert.equal(resolved[0].keywordId, "kw_brand_new");
-});
-
-test("resolveCanonicalKeywordIds does not remap when the match already equals the current ID", () => {
-  const keywords = [makeKeyword({ keywordId: "kw_same", keyword: "Gemini CLI" })];
-  const aliasMap = new Map([["gemini cli", "kw_same"]]);
-
-  const { resolved, remappedCount } = resolveCanonicalKeywordIds(keywords, aliasMap);
-
-  assert.equal(remappedCount, 0);
-  assert.equal(resolved[0].keywordId, "kw_same");
-});
-
-test("resolveCanonicalKeywordIds never assigns the same canonical ID to two different same-day keywords", () => {
-  const keywords = [
-    makeKeyword({ keywordId: "kw_a", keyword: "MCP Server" }),
-    makeKeyword({ keywordId: "kw_b", keyword: "MCP서버" }),
+test("여러 소식이 섞인 옛 이름표는 처음 만든 이름의 소식만 이어받는다", () => {
+  const id = buildKeywordId("DeepSeek Harness");
+  const history = [
+    seen(id, "DeepSeek Harness", "2026-12-01T00:00:00Z"),
+    seen(id, "Gemini Live", "2026-12-20T00:00:00Z"),
   ];
-  // Both alias forms happen to point at the same historical canonical ID.
-  const aliasMap = new Map([
-    ["mcp server", "kw_history_mcp"],
-    ["mcp서버", "kw_history_mcp"],
-  ]);
-
-  const { resolved, remappedCount } = resolveCanonicalKeywordIds(keywords, aliasMap);
-
-  assert.equal(remappedCount, 1);
-  const ids = resolved.map((k) => k.keywordId);
-  assert.equal(ids.includes("kw_history_mcp"), true);
-  assert.equal(new Set(ids).size, 2, "each resolved keyword must keep a distinct id");
+  assert.deepEqual(resolveIds(["딥시크 하네스"], history), [id]);
+  assert.deepEqual(resolveIds(["Gemini Live"], history), [buildKeywordId("Gemini Live")]);
 });
 
-test("resolveCanonicalKeywordIds does not let a remap steal another same-run keyword's own slug ID", () => {
-  // K1's alias resolves (via history) to "mcp_server" — which is exactly K2's own
-  // fresh slug ID (K2 itself has no alias match, so it would otherwise fall through
-  // and keep "mcp_server" as its own keywordId). Without reserving own IDs up front,
-  // K1 could steal "mcp_server" from K2, leaving both with the same keywordId.
-  const keywords = [
-    makeKeyword({ keywordId: "kw_abc123", keyword: "MCP 서버" }),
-    makeKeyword({ keywordId: "mcp_server", keyword: "MCP Server" }),
-  ];
-  const aliasMap = new Map([["mcp서버", "mcp_server"]]);
-
-  const { resolved } = resolveCanonicalKeywordIds(keywords, aliasMap);
-
-  const ids = resolved.map((k) => k.keywordId);
-  assert.equal(new Set(ids).size, 2, "each resolved keyword must keep a distinct id");
-  assert.equal(resolved[1].keywordId, "mcp_server", "K2 keeps its own slug ID");
-  assert.equal(resolved[0].keywordId, "kw_abc123", "K1 cannot steal K2's own slug ID");
+test("처음 이름을 알 수 없는 이름표는 이름이 모두 같은 소식일 때만 믿는다", () => {
+  assert.deepEqual(resolveIds(["MCP 서버"], [seen("old_id", "MCP Server"), seen("old_id", "MCP Servers")]), ["old_id"]);
+  assert.deepEqual(
+    resolveIds(["MCP 서버"], [seen("old_id", "MCP Server"), seen("old_id", "Gemini Live")]),
+    [buildKeywordId("MCP 서버")]
+  );
 });
 
-test("resolveCanonicalKeywordIds preserves all other NormalizedKeyword fields", () => {
+test("같은 소식의 이름표가 여럿이면 최근에 쓴 것을 고른다", () => {
+  assert.deepEqual(
+    resolveIds(["바이브 코딩"], [
+      seen("older", "바이브코딩", "2026-11-01T00:00:00Z"),
+      seen("newer", "vibe coding", "2026-12-20T00:00:00Z"),
+    ]),
+    ["newer"]
+  );
+});
+
+test("한 회차에서 이름표 하나를 두 소식에 붙이지 않는다", () => {
+  const ids = resolveIds(["MCP 서버", "MCP Server"], [seen("kw_history", "MCP Servers")]);
+  assert.equal(new Set(ids).size, 2);
+});
+
+test("다른 키워드가 이번 회차에 쓸 이름표를 빼앗지 않는다", () => {
+  const own = buildKeywordId("MCP Server");
+  const ids = resolveIds(["MCP 서버", "MCP Server"], [seen(own, "MCP Server")]);
+  assert.equal(ids[1], own);
+  assert.notEqual(ids[0], own);
+});
+
+test("이름표 말고 다른 값은 바꾸지 않는다", () => {
   const original = makeKeyword({ keywordId: "kw_x", keyword: "Gemini CLI", aliases: ["제미나이 CLI"] });
-  const aliasMap = new Map([["gemini cli", "kw_history_gemini_cli"]]);
-
-  const { resolved } = resolveCanonicalKeywordIds([original], aliasMap);
-
-  assert.equal(resolved[0].keyword, original.keyword);
-  assert.deepEqual(resolved[0].aliases, original.aliases);
-  assert.equal(resolved[0].candidates, original.candidates);
+  const { resolved, remappedCount } = resolveCanonicalKeywordIds(
+    [original],
+    buildCanonicalIdIndex([seen("kw_history", "Gemini CLI")])
+  );
+  assert.equal(remappedCount, 1);
+  assert.deepEqual(resolved[0], { ...original, keywordId: "kw_history" });
 });

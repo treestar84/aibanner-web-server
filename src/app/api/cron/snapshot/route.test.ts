@@ -30,8 +30,14 @@ test("cron invokes the tier demotion batch on the daily retention pass", () => {
   assert.match(routeSource, /await runTierDemotionBatch\(\)/);
   assert.match(
     routeSource,
-    /if \(runRetention\) \{\s*\n\s*try \{\s*\n\s*tierDemotionCount = await runTierDemotionBatch\(\)/,
+    /if \(cleanupDone\) \{\s*\n\s*try \{\s*\n\s*tierDemotionCount = await runTierDemotionBatch\(\)/,
   );
+});
+
+test("tier demotion waits for a successful cleanup so a failed day cannot demote twice", () => {
+  const calls = [...routeSource.matchAll(/runScheduledTierDemotion\(runRetention && retention\.retentionError === null\)/g)];
+  assert.equal(calls.length, 2);
+  assert.equal([...routeSource.matchAll(/await runScheduledTierDemotion\(/g)].length, 2);
 });
 
 test("neither community batch can take down the whole cron run", () => {
@@ -46,4 +52,14 @@ test("neither community batch can take down the whole cron run", () => {
 test("batch results are reported back in the cron response for observability", () => {
   assert.match(routeSource, /postSurvivalCount,/);
   assert.match(routeSource, /tierDemotionCount,/);
+});
+
+test("cron decides the daily cleanup itself and records it only after it succeeds", () => {
+  assert.match(routeSource, /get\("retention"\) === "1" \|\| \(await shouldRunCleanup\(\)\)/);
+  const cleanup = routeSource.indexOf("retention = await runRetentionPolicy()");
+  const marked = routeSource.indexOf("await markCleanupDone(");
+  const failed = routeSource.indexOf("retentionError = String(retentionErr)");
+  assert.ok(cleanup > 0 && cleanup < marked && marked < failed);
+  const workflow = readFileSync(new URL("../../../../../.github/workflows/cron_realtime.yml", import.meta.url), "utf8");
+  assert.doesNotMatch(workflow, /current_hour|retention=/);
 });

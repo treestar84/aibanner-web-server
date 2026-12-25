@@ -1,4 +1,5 @@
 import type { RssItem } from "./rss";
+import { collectParts, type SourceReport } from "./source_report";
 
 // Bluesky 공개 AppView API — SNS 발 신모델/신도구 신호 수집.
 // 주의: public.api.bsky.app은 일부 네트워크에서 403을 반환하므로 api.bsky.app 사용.
@@ -109,65 +110,45 @@ async function fetchDomainSearch(
   query: { q: string; domain: string },
   cutoff: Date
 ): Promise<RssItem[]> {
-  try {
-    const since = cutoff.toISOString();
-    const url =
-      `${BSKY_API}/app.bsky.feed.searchPosts?q=${encodeURIComponent(query.q)}` +
-      `&domain=${encodeURIComponent(query.domain)}&sort=top&since=${encodeURIComponent(since)}&limit=25`;
-    const res = await fetch(url, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = (await res.json()) as { posts?: BskyPost[] };
-    return filterSearchPosts(data.posts ?? [], cutoff);
-  } catch (err) {
-    console.warn(
-      `[bluesky_source] search(${query.q}@${query.domain}) failed:`,
-      (err as Error).message
-    );
-    return [];
-  }
+  const since = cutoff.toISOString();
+  const url =
+    `${BSKY_API}/app.bsky.feed.searchPosts?q=${encodeURIComponent(query.q)}` +
+    `&domain=${encodeURIComponent(query.domain)}&sort=top&since=${encodeURIComponent(since)}&limit=25`;
+  const res = await fetch(url, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = (await res.json()) as { posts?: BskyPost[] };
+  return filterSearchPosts(data.posts ?? [], cutoff);
 }
 
 async function fetchAuthorFeed(actor: string, cutoff: Date): Promise<RssItem[]> {
-  try {
-    const url =
-      `${BSKY_API}/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(actor)}` +
-      `&limit=20&filter=posts_no_replies`;
-    const res = await fetch(url, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = (await res.json()) as { feed?: Array<{ post?: BskyPost }> };
-    const posts = (data.feed ?? [])
-      .map((entry) => entry.post)
-      .filter((post): post is BskyPost => post != null);
-    return filterCuratedPosts(posts, cutoff);
-  } catch (err) {
-    console.warn(`[bluesky_source] author(${actor}) failed:`, (err as Error).message);
-    return [];
-  }
+  const url =
+    `${BSKY_API}/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(actor)}` +
+    `&limit=20&filter=posts_no_replies`;
+  const res = await fetch(url, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = (await res.json()) as { feed?: Array<{ post?: BskyPost }> };
+  const posts = (data.feed ?? [])
+    .map((entry) => entry.post)
+    .filter((post): post is BskyPost => post != null);
+  return filterCuratedPosts(posts, cutoff);
 }
 
-export async function collectBlueskyItems(windowHours = 72): Promise<RssItem[]> {
+export async function collectBlueskyItems(windowHours = 72): Promise<SourceReport> {
   const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000);
-
-  const results = await Promise.all([
-    ...BSKY_DOMAIN_SEARCHES.map((query) => fetchDomainSearch(query, cutoff)),
-    ...BSKY_CURATED_ACCOUNTS.map((actor) => fetchAuthorFeed(actor, cutoff)),
+  return collectParts([
+    ...BSKY_DOMAIN_SEARCHES.map((query) => ({
+      name: `${query.q}@${query.domain}`,
+      collect: () => fetchDomainSearch(query, cutoff),
+    })),
+    ...BSKY_CURATED_ACCOUNTS.map((actor) => ({
+      name: actor,
+      collect: () => fetchAuthorFeed(actor, cutoff),
+    })),
   ]);
-
-  // 채널 간 중복 제거 (link 기준)
-  const seen = new Set<string>();
-  const items: RssItem[] = [];
-  for (const item of results.flat()) {
-    if (seen.has(item.link)) continue;
-    seen.add(item.link);
-    items.push(item);
-  }
-
-  console.log(`[bluesky_source] ${items.length} post(s)`);
-  return items;
 }

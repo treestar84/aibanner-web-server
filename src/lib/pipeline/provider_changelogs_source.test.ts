@@ -1,91 +1,68 @@
-import test from "node:test";
 import assert from "node:assert/strict";
+import test from "node:test";
 
 import {
+  collectProviderChangelogItems,
+  parseChangelogMarkdown,
   PROVIDER_CHANGELOGS,
-  mapProviderChangelogEntries,
 } from "./provider_changelogs_source";
 
-const CUTOFF = new Date("2026-06-08T00:00:00.000Z");
+const NOW = new Date("2026-12-25T00:00:00Z");
+const [CLAUDE, GEMINI] = PROVIDER_CHANGELOGS;
 
-test("PROVIDER_CHANGELOGS includes official model/API providers", () => {
-  assert.ok(PROVIDER_CHANGELOGS.some((config) => config.provider === "OpenAI"));
-  assert.ok(PROVIDER_CHANGELOGS.some((config) => config.provider === "Anthropic"));
-  assert.ok(PROVIDER_CHANGELOGS.some((config) => config.provider === "Gemini"));
-  assert.ok(PROVIDER_CHANGELOGS.some((config) => config.provider === "Mistral"));
-});
+const CLAUDE_PAGE = `
+### December 22, 2026
 
-test("mapProviderChangelogEntries maps recent model and API entries", () => {
-  const items = mapProviderChangelogEntries(
-    [
-      {
-        title: "June 10",
-        publishedAt: new Date("2026-06-10T00:00:00.000Z"),
-        text: "MODEL RELEASED: Claude Fable 5 is now available for coding and agentic workloads.",
-        url: "https://example.com/changelog",
-      },
-    ],
-    PROVIDER_CHANGELOGS[1],
-    CUTOFF
-  );
+* The TLS certificates for the Claude API are changing. A new format was released.
+* We’ve launched **[Claude Opus 5.6](https://example.com/opus)** (\`claude-opus-5-6\`), built for long-running work. It costs $4.
+* Reports can now have empty values.
 
-  assert.equal(items.length, 1);
-  assert.equal(items[0].title, "Anthropic: MODEL RELEASED: Claude Fable 5");
-  assert.equal(items[0].tier, "P1_CONTEXT");
+### December 1, 2026
+
+* We’ve launched an older thing.
+`;
+const GEMINI_PAGE = `
+## December 18, 2026 {#12-18-2026}
+
+*   **Gemini Helium (\`gemini-helium\`) generally available (GA)**: Released
+    [Gemini Helium](/docs/models) on both tiers.
+
+    It has a 1M-token window.
+*   **Old model**: Deprecated and shut down.
+`;
+
+test("새로 나온 것만 제목과 설명으로 옮긴다", () => {
+  const items = parseChangelogMarkdown(CLAUDE_PAGE, CLAUDE, NOW);
+  assert.deepEqual(items.map(({ title }) => title), [
+    "Claude API: We’ve launched Claude Opus 5.6, built for long-running work",
+    "Claude API: We’ve launched an older thing",
+  ]);
+  assert.ok(items[0].summary.includes("It costs $4."));
   assert.equal(items[0].sourceDomain, "platform.claude.com");
-  assert.equal(items[0].feedTitle, "Anthropic Provider Changelog");
-  assert.ok(items[0].summary.includes("coding and agentic workloads"));
 });
 
-test("mapProviderChangelogEntries extracts launched model names from provider prose", () => {
-  const items = mapProviderChangelogEntries(
-    [
-      {
-        title: "June 10, 2026",
-        publishedAt: new Date("2026-06-10T00:00:00.000Z"),
-        text: "We've launched Claude Fable 5 (claude-fable-5), our most capable widely released model.",
-        url: "https://example.com/changelog",
-      },
-      {
-        title: "June 10, 2026",
-        publishedAt: new Date("2026-06-10T00:00:00.000Z"),
-        text: "We announced the deprecation of Claude Opus 4.1, with retirement scheduled later.",
-        url: "https://example.com/deprecation",
-      },
-    ],
-    PROVIDER_CHANGELOGS[1],
-    CUTOFF
-  );
-
-  assert.equal(items.length, 1);
-  assert.equal(items[0].title, "Anthropic: Claude Fable 5");
+test("굵은 제목과 여러 줄 설명을 읽는다", () => {
+  const [item, ...rest] = parseChangelogMarkdown(GEMINI_PAGE, GEMINI, NOW);
+  assert.equal(rest.length, 0);
+  assert.equal(item.title, "Gemini API: Gemini Helium generally available (GA)");
+  assert.ok(item.summary.includes("1M-token window"));
 });
 
-test("mapProviderChangelogEntries filters old, bugfix-only, and off-topic entries", () => {
-  const items = mapProviderChangelogEntries(
-    [
-      {
-        title: "June 7",
-        publishedAt: new Date("2026-06-07T00:00:00.000Z"),
-        text: "MODEL RELEASED: Old model",
-        url: "https://example.com/old",
-      },
-      {
-        title: "June 10",
-        publishedAt: new Date("2026-06-10T00:00:00.000Z"),
-        text: "Fixed a typo in the documentation.",
-        url: "https://example.com/bugfix",
-      },
-      {
-        title: "June 10",
-        publishedAt: new Date("2026-06-10T00:00:00.000Z"),
-        text: "Billing dashboard now has new invoice filters.",
-        url: "https://example.com/billing",
-      },
-    ],
-    PROVIDER_CHANGELOGS[0],
-    CUTOFF
-  );
+test("같은 문서의 소식마다 주소가 달라 하나로 합쳐지지 않는다", () => {
+  const links = parseChangelogMarkdown(CLAUDE_PAGE, CLAUDE, NOW).map(({ link }) => link);
+  assert.equal(new Set(links).size, links.length);
+  assert.ok(links.every((link) => link.startsWith(`${CLAUDE.pageUrl}#:~:text=`)));
+});
 
-  assert.equal(items.length, 0);
+test("날짜만 있는 글을 앞날의 글로 적지 않는다", () => {
+  const morning = new Date("2026-12-22T03:00:00Z");
+  assert.deepEqual(parseChangelogMarkdown(CLAUDE_PAGE, CLAUDE, morning)[0].publishedAt, morning);
+});
+
+test("문서 모양이 바뀌면 새 글 없음이 아니라 실패로 알린다", async () => {
+  const reply = (text: string) => async () => ({ bytes: Buffer.from(text), contentType: "text/markdown", url: "" });
+  const report = await collectProviderChangelogItems(24, async (url) =>
+    (url === CLAUDE.markdownUrl ? reply("# Moved") : reply(GEMINI_PAGE))(), NOW);
+  assert.deepEqual(report.items, []);
+  assert.deepEqual(report.problems, [{ part: "Claude API", reason: "no dated entries found" }]);
 });

@@ -1,6 +1,6 @@
 # AI 트렌드 위젯 — 파이프라인 동작 문서
 
-> 최종 업데이트: 2026-06-08
+> 최종 업데이트: 2026-12-25
 > 관련 코드: `src/lib/pipeline/`
 
 ---
@@ -24,12 +24,12 @@ YouTube 채널 RSS → 영상 metadata prefix 파싱 → longform/shorts 분류 
 
 ### 피드 구성
 
-RSS 피드를 4개 티어로 분류합니다. 별도 API/RSS 수집기(Product Hunt Top, Reddit, GitHub, YouTube, Techmeme, Google Alerts 등)는 `snapshot.ts`의 `SOURCE_PLANS`에서 함께 실행됩니다. 티어는 이후 스코어링의 authority 점수에 반영됩니다.
+RSS 피드를 4개 티어로 분류합니다. 별도 API/RSS 수집기(Product Hunt Top, Reddit, GitHub, YouTube, Techmeme 등)는 `snapshot.ts`의 `SOURCE_PLANS`에서 함께 실행됩니다. 티어는 이후 스코어링의 authority 점수에 반영됩니다.
 
 | 티어 | 설명 | 예시 |
 |---|---|---|
 | `P0_CURATED` | 고품질 AI 공식 블로그 | OpenAI Blog, Anthropic Blog, HuggingFace Blog |
-| `P1_CONTEXT` | AI 전문 뉴스 미디어 | TechCrunch AI, VentureBeat AI, The Verge AI |
+| `P1_CONTEXT` | AI 전문 뉴스 미디어 | TechCrunch AI, The Verge AI, LangChain Blog |
 | `P2_RAW` | 한국어 AI 뉴스 | ZDNet Korea 등 |
 | `COMMUNITY` | 커뮤니티/RSS | Dev.to, HackerNews AI, Towards AI |
 
@@ -37,14 +37,15 @@ RSS 피드를 4개 티어로 분류합니다. 별도 API/RSS 수집기(Product H
 
 - `Google AI (The Keyword)`: `rss.ts`의 일반 RSS 카탈로그에 `P1_CONTEXT`로 포함합니다. Google 공식 AI 발표 채널이지만 PR 성격이 있어 최상위 공식 릴리스보다 한 단계 낮게 취급합니다.
 - `Techmeme Big Tech`: `techmeme_source.ts`에서 Techmeme RSS를 읽고 Google, Microsoft, Apple, Meta, Amazon, NVIDIA, OpenAI, Anthropic 등 빅테크 키워드가 포함된 항목만 `P1_CONTEXT`로 수집합니다.
-- `Google Alerts`: `google_alerts_source.ts`의 `GOOGLE_ALERTS_FEEDS`에 하드코딩된 Alert RSS만 수집합니다. Google Alerts RSS URL은 쿼리만으로 만들 수 없으므로 google.com/alerts에서 Alert를 만든 뒤 RSS feed URL을 `url` 필드에 넣어야 합니다. Alert 피드는 검색 결과 기반이라 노이즈가 높으므로 기본 tier는 `P2_RAW`입니다.
+- `공식 변경 기록`: `provider_changelogs_source.ts`에서 Claude API와 Gemini API의 변경 기록 문서를 읽습니다. 피드가 없는 문서라 날짜 제목 아래 항목을 나눠 읽으며, 형식이 바뀌어 날짜를 찾지 못하면 실패로 적습니다.
 
 ### 수집 조건
 
 - **48시간 컷오프**: `pubDate` 또는 `isoDate` 기준으로 48시간 이내 아이템만 수집
   - RSS 2.0은 `pubDate`, Atom 피드는 `isoDate` 필드를 사용하므로 둘 다 확인
 - **URL 기준 중복 제거**: 동일 URL 아이템은 한 번만 포함
-- **오류 무시**: 피드 fetch 실패 시 해당 피드만 스킵, 전체 파이프라인은 계속 진행
+- **오류 구분**: 실패한 피드가 있어도 전체 파이프라인은 계속 진행하되, "새 글 없음"과 "실패"를 `[sources]` 로그에서 구분합니다(`source_report.ts`). 60일 넘게 새 글이 없거나 날짜를 읽을 수 없는 피드도 실패로 적습니다
+- **다시 수집**: 실패한 소스는 마지막 성공 시각을 옮기지 않으므로 다음 회차에 빠진 기간을 다시 수집합니다
 
 ### 예상 수집량
 
@@ -241,36 +242,36 @@ is_new = true  (이전 스냅샷에 없던 키워드)
 
 ---
 
-## 5단계: 외부 검색 보강 (`tavily.ts`, `naver_search.ts`)
+## 소식 구분과 근거 (`topic_identity.ts`, `evidence_match.ts`)
 
-Top 10 키워드 각각에 대해 Tavily Search API로 3가지 카테고리의 글로벌 소스를 수집하고,
-Naver Search API 자격 증명이 있으면 한국 뉴스/블로그/카페글을 보수적으로 추가 수집합니다.
+- **이름표**: 이름을 낱말·버전·회사로 나눠 비교합니다. 띄어쓰기, 한글/영문 표기, 회사 이름 유무만 다르면 같은 소식입니다. 버전, 등급(Pro/Flash 등), 제품 낱말, 회사가 다르면 다른 소식입니다. 판단할 수 없으면 묶지 않습니다.
+- **근거 기사**: 제목에 이름이 그대로 있는 글만 바로 근거로 씁니다. 요약에 스치거나 낱말이 흩어진 글은 키워드를 뽑은 AI가 그 제목을 지목했을 때만 씁니다. 번호가 다른 글은 쓰지 않습니다.
+- **오래 떠 있는 소식**: 번호를 뺀 제품 계열로 셉니다(`topic_history.ts`). 번호만 바뀌며 매일 올라오는 도구가 매번 처음으로 계산되지 않습니다.
 
-### 검색 타입별 설정
+---
 
-| 타입 | 목적 | 수집 수 |
-|---|---|---|
-| `news` | 뉴스/블로그/기사 | 6개 |
-| `social` | 소셜/커뮤니티 반응 | 6개 |
-| `data` | 유튜브/문서/PDF/연구자료/이미지·영상 소스 | 6개 |
+## 5단계: 외부 검색 보강 (`search_budget.ts`, `tavily.ts`, `naver_search.ts`)
 
-Naver 보강 기본값:
+Top 10을 세 가지로 나눕니다(`snapshot.ts`의 `planTopicWork`).
+
+| 구분 | 조건 | 유료 검색 | 요약 |
+|---|---|---|---|
+| 이어 쓰기 | 최근 회차에 같은 소식이 있고 새 기사가 없음 | 0회 | 그대로 |
+| 다시 쓰기 | 새 기사가 나왔고, 요약이 24시간을 넘었거나 근거가 하나도 겹치지 않음 | 0회 | 회차마다 최대 3개 |
+| 새 소식 | 위에 해당하지 않음 | 1~2회 | 새로 씀 |
+
+- **회차별 한도**: Tavily가 알려 주는 남은 한도를 다음 달 1일까지 남은 회차로 나눕니다. 최근 7일 동안 실제로 실행된 횟수를 씁니다.
+- **나누는 순서**: 순위대로 모두 1회씩 먼저 쓰고, 남으면 원본 기사가 부족한 소식에 한 번 더 씁니다. 원본 기사가 서로 다른 3곳 이상에서 나왔으면 커뮤니티·영상·자료 검색 1회만 합니다.
+- **한도를 다 쓴 때**: Exa로 회차마다 최대 10회 검색합니다. 둘 다 없으면 원본 기사만으로 씁니다.
+- 로그: `[snapshot] Topic plan: new=…, refresh=…, reuse=…; paid searches=쓴 양/한도`
+
+Naver 보강은 자격 증명이 있을 때만 새 소식에 실행합니다.
 
 | 타입 | Naver 엔드포인트 | 기본 수집 수 |
 |---|---|---|
 | `news` | `/v1/search/news.json` | 2개 |
 | `social` | `/v1/search/blog.json` | 2개 |
 | `social` | `/v1/search/cafearticle.json` | 2개 |
-
-Naver 결과는 한국 자료 우선 노출을 위해 Tavily 결과와 병합 후 가산점 정렬합니다.
-Naver 자격 증명이 없거나 호출에 실패하면 Tavily-only로 동작합니다.
-
-### 호출 규모
-
-```
-Top 10 키워드 × 3 타입(보조 broad 질의 포함) = 약 30~50회 Tavily API 호출 / 스냅샷
-Naver 활성화 시 Top 10 키워드 × 3 엔드포인트 = 30회 Naver API 호출 / 스냅샷
-```
 
 각 소스 카드에는 title, url, domain, publishedAt, snippet, imageUrl이 포함됩니다.
 
@@ -294,26 +295,14 @@ Tavily가 imageUrl을 제공하지 않은 소스에 대해 OG 이미지를 추�
 
 ---
 
-## 7단계: 요약 생성 (`summarize.ts`)
+## 7단계: 요약 생성 (`topic_summary.ts`, `article_text.ts`)
 
-각 키워드의 뉴스 소스를 바탕으로 **gpt-4o-mini**가 한국어 요약을 생성합니다.
+근거 기사로 **gpt-6-luna**(`OPENAI_SUMMARY_MODEL`)가 한국어·영어 요약과 태그를 한 번에 씁니다.
 
-### 입력
-
-해당 키워드의 뉴스 소스 5개의 title + snippet. 뉴스가 없으면 전체 소스 상위 5개 사용.
-
-### 출력 제약
-
-- **약 440자 이내** 한국어 (기본값, `SUMMARY_MAX_CHARS`로 조정 가능)
-- 이모지 사용 금지
-- 불릿/번호 목록 금지
-- 자연스러운 문장체
-
-### 호출 규모
-
-```
-Top 10 키워드 × 1회 = 10회 gpt-4o-mini 호출 / 스냅샷
-```
+- **재료**: 근거 기사의 제목·발췌문과, 원문 페이지에서 직접 읽은 본문 최대 2개. 직접 읽지 못한 글에만 Jina Reader를 씁니다.
+- **내용**: 첫 문장은 무엇인지, 이어서 바뀐 점·숫자·쓸 수 있는 조건. 자료에 없는 내용은 쓰지 않습니다.
+- **검사**: 너무 짧거나 길면, 또는 "자료에 없다" 같은 말이 섞이면 한 번 다시 씁니다.
+- **실패**: 이전 요약이 있으면 그대로 두고, 새 소식이면 대표 기사 제목을 보여 준 뒤 다음 회차에 다시 씁니다.
 
 ---
 
@@ -345,12 +334,11 @@ youtube_recommend_channels : 추천 영상 수집 대상 채널
 
 | 항목 | 호출 수 | 비고 |
 |---|---|---|
-| OpenAI gpt-4o-mini | ~11회 | 클러스터링 1 + 요약 10 |
-| Tavily Search | ~30~50회 | 키워드 10 × 카테고리 3(+broad, news 보충) |
-| Naver Search | 최대 30회 | 키워드 10 × news/blog/cafe, 자격 증명 있을 때만 |
-| OG 이미지 fetch | ~100회 | HTTP 요청, 비용 없음 |
-| YouTube metadata fetch | 최근 72시간 영상 수만큼 | title/thumbnail은 RSS, duration/type은 HTML prefix 파싱 |
-| **하루 합계** | gpt-4o-mini ~44회, Tavily ~120~200회, Naver 최대 ~120회 | 스냅샷 4회/일 |
+| gpt-6-luna 요약 | 새 소식 + 다시 쓰기 최대 3 | 요약 1건에 약 $0.0006 |
+| gpt-4o-mini | 키워드 추출·번역·관련성 판정 | 묶음 호출 |
+| Tavily Search | 새 소식마다 1~2회 | 회차별 한도 안에서만 |
+| Exa Search | 최대 10회 | Tavily 한도가 없을 때만 |
+| 기사 본문·OG 이미지 | HTTP 요청 | 비용 없음 |
 
 ---
 
@@ -389,4 +377,3 @@ npm run db:migrate
 | P0_CURATED 피드 수집 불안정 | 일부 블로그 RSS URL 만료/변경 | 주기적 URL 검증 자동화 |
 | 한국어 키워드 ID 가독성 낮음 | slugify가 CJK 제거 → 해시 사용 | 로마자 표기 변환 or UUID |
 | 영문 키워드 편향 | 한국어 n-gram 추출 미지원 | 형태소 분석기 연동 (mecab/kiwi) |
-| Tavily/Naver 외부 검색 호출 비용 | 키워드×타입 조합 | 타입별 결과 수 조정, Naver는 2건씩 보수 유지 |

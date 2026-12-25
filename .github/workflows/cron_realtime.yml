@@ -26,15 +26,8 @@ jobs:
             exit 1
           fi
 
-          # Run retention once a day at UTC 00:10 (KST 09:10)
-          current_hour=$(date -u +"%H")
-          if [ "${current_hour}" = "00" ]; then
-            retention="1"
-          else
-            retention="0"
-          fi
-
-          endpoint="${APP_URL%/}/api/cron/snapshot?mode=realtime&retention=${retention}"
+          # 하루 한 번 하는 정리는 서버가 마지막 성공 시각을 보고 스스로 판단한다.
+          endpoint="${APP_URL%/}/api/cron/snapshot?mode=realtime"
           body_file="$(mktemp)"
           success=0
           status="000"
@@ -66,7 +59,6 @@ jobs:
             echo "- Endpoint: \`${endpoint}\`"
             echo "- HTTP Status: \`${status}\`"
             echo "- Success: \`${success}\`"
-            echo "- Retention: \`${retention}\`"
             echo ""
             echo "### Response"
             echo '```json'

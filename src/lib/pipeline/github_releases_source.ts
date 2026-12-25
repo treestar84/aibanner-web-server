@@ -1,4 +1,5 @@
 import type { RssItem } from "./rss";
+import { collectParts, SourceDisabledError, type SourceReport } from "./source_report";
 
 // ─── Tracked Repos ───────────────────────────────────────────────────────────
 
@@ -35,6 +36,9 @@ interface GithubRelease {
   body: string | null;
 }
 
+/** 제목에 붙이는 시험판 표시. 순위 정책이 이 표시로 시험판을 알아본다. */
+export const PRERELEASE_MARK = "(pre-release)";
+
 // ─── Fetch ───────────────────────────────────────────────────────────────────
 
 async function fetchReleases(
@@ -42,77 +46,48 @@ async function fetchReleases(
   token: string,
   cutoff: Date
 ): Promise<RssItem[]> {
-  try {
-    const res = await fetch(
-      `https://api.github.com/repos/${repo}/releases?per_page=5`,
-      {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-        },
-        signal: AbortSignal.timeout(6000),
-      }
-    );
-
-    if (!res.ok) {
-      if (res.status === 404) return []; // repo not found or private
-      throw new Error(`HTTP ${res.status}`);
+  const res = await fetch(
+    `https://api.github.com/repos/${repo}/releases?per_page=5`,
+    {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+      signal: AbortSignal.timeout(6000),
     }
+  );
 
-    const releases: GithubRelease[] = await res.json();
-
-    return releases
-      .filter((r) => {
-        const pubDate = new Date(r.published_at);
-        return pubDate > cutoff;
-      })
-      .map((r) => ({
-        title: `${repo} ${r.tag_name}${r.prerelease ? " (pre-release)" : ""}: ${r.name ?? r.tag_name}`,
-        link: r.html_url,
-        publishedAt: new Date(r.published_at),
-        summary: (r.body ?? "").slice(0, 500),
-        sourceDomain: "github.com",
-        feedTitle: `GitHub Release: ${repo}`,
-        tier: "P1_CONTEXT" as const,
-        lang: "en",
-      }));
-  } catch (err) {
-    console.warn(
-      `[github_releases] Failed ${repo}: ${(err as Error).message}`
-    );
-    return [];
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
   }
+
+  const releases: GithubRelease[] = await res.json();
+
+  return releases
+    .filter((r) => {
+      const pubDate = new Date(r.published_at);
+      return pubDate > cutoff;
+    })
+    .map((r) => ({
+      title: `${repo} ${r.tag_name}${r.prerelease ? ` ${PRERELEASE_MARK}` : ""}: ${r.name ?? r.tag_name}`,
+      link: r.html_url,
+      publishedAt: new Date(r.published_at),
+      summary: (r.body ?? "").slice(0, 500),
+      sourceDomain: "github.com",
+      feedTitle: `GitHub Release: ${repo}`,
+      tier: "P1_CONTEXT" as const,
+      lang: "en",
+    }));
 }
 
 // ─── Public API ──────────────────────────────────────────────────────────────
 
-export async function collectGithubReleaseItems(
-  windowHours = 72
-): Promise<RssItem[]> {
+export async function collectGithubReleaseItems(windowHours = 72): Promise<SourceReport> {
   const token = process.env.GITHUB_TOKEN;
-  if (!token) {
-    console.log("[github_releases] No GITHUB_TOKEN, skipping");
-    return [];
-  }
-
+  if (!token) throw new SourceDisabledError("GITHUB_TOKEN not set");
   const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000);
-
-  const results = await Promise.allSettled(
-    TRACKED_REPOS.map((repo) => fetchReleases(repo, token, cutoff))
+  return collectParts(
+    TRACKED_REPOS.map((repo) => ({ name: repo, collect: () => fetchReleases(repo, token, cutoff) }))
   );
-
-  const all: RssItem[] = [];
-  for (let i = 0; i < results.length; i++) {
-    const r = results[i];
-    if (r.status === "fulfilled" && r.value.length > 0) {
-      console.log(
-        `[github_releases] ${TRACKED_REPOS[i]}: ${r.value.length} releases`
-      );
-      all.push(...r.value);
-    }
-  }
-
-  console.log(`[github_releases] Total: ${all.length} releases`);
-  return all;
 }

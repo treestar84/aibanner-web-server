@@ -70,13 +70,6 @@ test("RSS_FEEDS includes Pragmatic Engineer as P1_CONTEXT", () => {
   assert.equal(feed.lang, "en");
 });
 
-test("RSS_FEEDS includes 宝玉 (baoyu.io) as P1_CONTEXT", () => {
-  const feed = findFeed("https://baoyu.io/feed.xml");
-  assert.ok(feed, "宝玉 feed should exist");
-  assert.equal(feed.tier, "P1_CONTEXT");
-  assert.equal(feed.lang, "en");
-});
-
 // ─── Phase 3: 3점 미반영 → 조건부 추가 (피드 작동 확인된 것만) ──────────────
 
 test("RSS_FEEDS includes Towards AI as COMMUNITY", () => {
@@ -88,9 +81,11 @@ test("RSS_FEEDS includes Towards AI as COMMUNITY", () => {
 
 // ─── Phase 4: 기존 문제 소스 제거 ────────────────────────────────────────────
 
-test("RSS_FEEDS does not include broken AI타임스 feed (404)", () => {
+test("RSS_FEEDS restores AI타임스 as P2_RAW after feed recovery", () => {
   const feed = findFeed("https://www.aitimes.com/rss/allArticle.xml");
-  assert.equal(feed, undefined, "AI타임스 404 feed should be removed");
+  assert.ok(feed, "recovered AI타임스 feed should be collected");
+  assert.equal(feed.tier, "P2_RAW");
+  assert.equal(feed.lang, "ko");
 });
 
 test("RSS_FEEDS does not include WAF-blocked 전자신문 AI feed", () => {
@@ -144,27 +139,8 @@ test("Phase 1: 한국 기술 블로그 P0 — 토스", () => {
   assert.equal(feed.lang, "ko");
 });
 
-test("Phase 1: 한국 기술 블로그 P0 — GeekNews Blog", () => {
-  const feed = findFeed("https://news.hada.io/rss/blog");
-  assert.ok(feed, "GeekNews Blog feed should exist");
-  assert.equal(feed.tier, "P0_CURATED");
-  assert.equal(feed.lang, "ko");
-});
-
 test("제거 — 우아한형제들 (Cloudflare WAF가 모든 자동화 클라이언트를 403으로 차단)", () => {
   assert.equal(findFeed("https://techblog.woowahan.com/feed/"), undefined);
-});
-
-test("Phase 1: COMMUNITY 추가 — Show HN", () => {
-  const feed = findFeed("https://hnrss.org/show?points=30&count=20");
-  assert.ok(feed, "Show HN feed should exist");
-  assert.equal(feed.tier, "COMMUNITY");
-});
-
-test("Phase 1: COMMUNITY 추가 — GitHub Trending", () => {
-  const feed = findFeed("https://mshibanami.github.io/GitHubTrendingRSS/daily/all.xml");
-  assert.ok(feed, "GitHub Trending feed should exist");
-  assert.equal(feed.tier, "COMMUNITY");
 });
 
 test("Phase 1: P0 → P1 강등 — Google Research Blog", () => {
@@ -224,5 +200,31 @@ test("Phase 1: 추가 한국 매체 3종(네이버 D2 / 카카오 / LINE) 존재
     const feed = findFeed(url);
     assert.ok(feed, `한국 RSS ${url} 누락`);
     assert.equal(feed.lang, "ko");
+  }
+});
+
+test("고장 난 피드 정리 (2026-12-25): 폐지·차단·중단된 주소를 다시 넣지 않는다", () => {
+  for (const url of [
+    "https://www.promppy.com/rss.xml",
+    "https://venturebeat.com/category/ai/feed/",
+    "https://news.hada.io/rss/blog",
+    "https://baoyu.io/feed.xml",
+    "https://hnrss.org/show?points=30&count=20",
+    "https://mshibanami.github.io/GitHubTrendingRSS/daily/all.xml",
+    "https://www.semianalysis.com/feed",
+    "https://changelog.langchain.com/feed",
+  ]) {
+    assert.equal(findFeed(url), undefined, url);
+  }
+});
+
+test("고장 난 피드 정리 (2026-12-25): 주소를 옮긴 곳과 공식 변경 기록을 넣는다", () => {
+  for (const url of [
+    "https://newsletter.semianalysis.com/feed",
+    "https://www.langchain.com/blog/rss.xml",
+    "https://cursor.com/changelog/rss.xml",
+    "https://github.blog/changelog/feed/",
+  ]) {
+    assert.equal(findFeed(url)?.tier, "P1_CONTEXT", url);
   }
 });

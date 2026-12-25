@@ -1,3 +1,4 @@
+import { PRERELEASE_MARK } from "./github_releases_source";
 import { applyInternalDelta } from "./manual_priority";
 import type { NormalizedKeyword } from "./keywords";
 import type { RssItem } from "./rss";
@@ -325,6 +326,51 @@ export function buildKeywordPolicyMap(
     map.set(keyword.keywordId, inferKeywordPolicyMeta(keyword, sourceItems));
   }
   return map;
+}
+
+/** 순위 밖에 한 줄로 묶는 소식의 종류. 앱이 이 값으로 알아보므로 바꾸지 않는다. */
+export const DEV_RELEASE_GROUP_KEY = "dev-release";
+
+/**
+ * GitHub에 올라온 시험판이거나, 빌드·패치 번호만 오른 버전 소식인지.
+ * 4.0 → 5.0 같은 정식 버전과 5.0.0처럼 끝자리가 0인 첫 배포는 해당하지 않는다.
+ */
+export function isDevRelease(
+  keyword: NormalizedKeyword,
+  sourceItems: RssItem[]
+): boolean {
+  const versionKind = classifyVersionKind(keyword.keyword);
+  if (versionKind === "none") return false;
+
+  const releases = [...keyword.candidates.matchedItems]
+    .map((idx) => sourceItems[idx])
+    .filter(
+      (item) =>
+        item &&
+        (item.feedTitle.startsWith("GitHub Release: ") ||
+          /^https:\/\/github\.com\/[^/]+\/[^/]+\/releases\//.test(item.link))
+    );
+  if (releases.length === 0) return false;
+  if (releases.every((item) => item.title.includes(PRERELEASE_MARK))) return true;
+
+  const firstOfSeries = /\d+\.\d+\.0(?![\d.])/.test(keyword.keyword);
+  return versionKind === "build" || (versionKind === "patch" && !firstOfSeries);
+}
+
+/** 순서를 지킨 채 순위를 매길 소식과 묶을 소식으로 나눈다. */
+export function separateDevReleases<T extends { keyword: NormalizedKeyword }>(
+  items: T[],
+  sourceItems: RssItem[],
+  isPinned: (item: T) => boolean
+): { ranked: T[]; devReleases: T[] } {
+  const ranked: T[] = [];
+  const devReleases: T[] = [];
+  for (const item of items) {
+    // 운영자가 직접 올린 키워드는 종류와 상관없이 그 자리를 지킨다.
+    const grouped = !isPinned(item) && isDevRelease(item.keyword, sourceItems);
+    (grouped ? devReleases : ranked).push(item);
+  }
+  return { ranked, devReleases };
 }
 
 export function calculateKeywordPolicyDelta(

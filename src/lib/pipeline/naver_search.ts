@@ -1,3 +1,4 @@
+import { knownPublicationTime } from "./source_publication_time";
 import type { PrimaryType } from "./source_category";
 import { SNIPPET_MAX_CHARS } from "./snippet_policy";
 import { recordDiagnostic, diagnosticFailure } from "./diagnostics";
@@ -100,19 +101,8 @@ export function stripNaverHtml(value: string | undefined): string {
 }
 
 export function parseNaverPublishedAt(item: NaverSearchItem): string | null {
-  if (item.pubDate) {
-    const date = new Date(item.pubDate);
-    if (!Number.isNaN(date.getTime())) return date.toISOString();
-  }
-
-  if (item.postdate && /^\d{8}$/.test(item.postdate)) {
-    const year = Number.parseInt(item.postdate.slice(0, 4), 10);
-    const month = Number.parseInt(item.postdate.slice(4, 6), 10) - 1;
-    const day = Number.parseInt(item.postdate.slice(6, 8), 10);
-    return new Date(Date.UTC(year, month, day)).toISOString();
-  }
-
-  return null;
+  // Blog postdate contains only a calendar day. Midnight UTC would invent a 09:00 KST publication.
+  return knownPublicationTime(item.pubDate ?? null);
 }
 
 function toSource(item: NaverSearchItem, type: SourceType): NaverSource | null {

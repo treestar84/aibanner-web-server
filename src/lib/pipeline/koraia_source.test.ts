@@ -47,21 +47,20 @@ test("KORAIA fails closed on changed endpoint, private keys, HTTP and invalid JS
   for (const html of ["", "SUPABASE_URL='https://evil.com'; SUPABASE_ANON_KEY='sb_publishable_test'",
     "SUPABASE_URL='https://kydkwdwtsqsjxasirxoi.supabase.co'; SUPABASE_ANON_KEY='sb_secret_private'"]) {
     let calls = 0;
-    const items = await collectKoraiaItems(24, async (url) => {
+    await assert.rejects(collectKoraiaItems(24, async (url) => {
       calls++;
       return { bytes: Buffer.from(html), contentType: "text/html", url };
-    }, now);
-    assert.deepEqual(items, []);
+    }, now), /configuration changed/);
     assert.equal(calls, 1);
   }
-  assert.deepEqual(await collectKoraiaItems(24, async () => { throw new Error("HTTP 429"); }, now), []);
+  await assert.rejects(collectKoraiaItems(24, async () => { throw new Error("HTTP 429"); }, now), /HTTP 429/);
   let calls = 0;
-  assert.deepEqual(await collectKoraiaItems(24, async (url) => {
+  await assert.rejects(collectKoraiaItems(24, async (url) => {
     calls++;
     const text = calls === 1
       ? "SUPABASE_URL='https://kydkwdwtsqsjxasirxoi.supabase.co'; SUPABASE_ANON_KEY='sb_publishable_test'"
       : "not JSON";
     return { bytes: Buffer.from(text), contentType: "text/html", url };
-  }, now), []);
+  }, now), SyntaxError);
   assert.equal(calls, 2);
 });

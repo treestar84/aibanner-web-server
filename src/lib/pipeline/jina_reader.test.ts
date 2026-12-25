@@ -20,6 +20,31 @@ function buildSource(overrides: Partial<TavilySource> = {}): TavilySource {
   };
 }
 
+/** 직접 읽기가 모두 실패해 Jina Reader로 넘어가는 상황 */
+const cannotRead = async () => null;
+
+test("직접 읽을 수 있으면 유료 Jina Reader를 부르지 않는다", async () => {
+  const originalFetch = global.fetch;
+  global.fetch = (async () => { throw new Error("must not call Jina"); }) as typeof fetch;
+  try {
+    const sources = ["blocked", "a", "b", "c"].map((name) => buildSource({ url: `https://example.com/${name}` }));
+    const result = await fetchTopSourceFullTexts(sources, 2, async (url) => (url.endsWith("blocked") ? null : `text of ${url}`));
+    assert.deepEqual(result.map(({ url }) => url), ["https://example.com/a", "https://example.com/b"]);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("여러 소식이 모인 변경 기록 문서는 통째로 읽지 않는다", async () => {
+  const read: string[] = [];
+  await fetchTopSourceFullTexts(
+    [buildSource({ url: "https://platform.claude.com/docs/en/release-notes/overview#:~:text=We%20launched" })],
+    2,
+    async (url) => { read.push(url); return "text"; }
+  );
+  assert.deepEqual(read, []);
+});
+
 test("fetchFullText returns null on non-2xx response", async () => {
   const originalFetch = global.fetch;
   global.fetch = (async () => new Response("nope", { status: 500 })) as typeof fetch;
@@ -77,7 +102,7 @@ test("fetchTopSourceFullTexts returns [] when JINA_READER_ENABLED=false", async 
   process.env.JINA_READER_ENABLED = "false";
 
   try {
-    const result = await fetchTopSourceFullTexts([buildSource()], 2);
+    const result = await fetchTopSourceFullTexts([buildSource()], 2, cannotRead);
     assert.deepEqual(result, []);
   } finally {
     process.env.JINA_READER_ENABLED = original;
@@ -103,7 +128,7 @@ test("fetchTopSourceFullTexts skips youtube, pdf, and x.com URLs", async () => {
   }) as typeof fetch;
 
   try {
-    const result = await fetchTopSourceFullTexts(sources, 4);
+    const result = await fetchTopSourceFullTexts(sources, 4, cannotRead);
     assert.deepEqual(result, []);
     assert.equal(fetchCalls, 0);
   } finally {
@@ -131,7 +156,7 @@ test("fetchTopSourceFullTexts keeps only texts >= 300 chars", async () => {
   }) as typeof fetch;
 
   try {
-    const result = await fetchTopSourceFullTexts(sources, 2);
+    const result = await fetchTopSourceFullTexts(sources, 2, cannotRead);
     assert.equal(result.length, 1);
     assert.equal(result[0].url, "https://example.com/long");
   } finally {
@@ -174,7 +199,7 @@ test("fetchTopSourceFullTexts logs failure breakdown by reason (skippedDomain/to
   }) as typeof console.log;
 
   try {
-    const result = await fetchTopSourceFullTexts(sources, 4);
+    const result = await fetchTopSourceFullTexts(sources, 4, cannotRead);
     assert.equal(result.length, 1);
     assert.equal(result[0].url, "https://example.com/ok");
 
