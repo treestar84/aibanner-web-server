@@ -19,7 +19,7 @@ const OFFICIAL_COMPANIES: readonly OfficialCompany[] = [
     sites: ["blogs.microsoft.com", "devblogs.microsoft.com", "azure.microsoft.com"],
   },
   { names: ["github", "copilot"], sites: ["github.blog", "docs.github.com"] },
-  { names: ["moonshot", "kimi"], sites: ["kimi.ai/blog", "kimi.ai/resources", "platform.kimi.ai", "moonshot.ai", "moonshot.cn"] },
+  { names: ["moonshot", "kimi"], sites: ["kimi.ai/blog", "kimi.ai/resources", "platform.kimi.ai", "platform.moonshot.ai", "platform.moonshot.cn"] },
   { names: ["deepseek"], sites: ["deepseek.com"] },
   { names: ["qwen", "alibaba"], sites: ["qwen.ai", "qwenlm.github.io", "alibabacloud.com/help", "alibabacloud.com/press-room"] },
   { names: ["tencent", "hunyuan"], sites: ["tencent.com/en-us", "hunyuan.tencent.com"] },

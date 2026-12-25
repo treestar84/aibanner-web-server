@@ -32,6 +32,7 @@ test("third-party pages under a company's domain are not official", () => {
   assert.equal(isOfficialSource("https://cloud.tencent.com/developer/article/1", { keyword: "Tencent Hy4.1" }), false);
   assert.equal(isOfficialSource("https://www.alibabacloud.com/blog/x", { keyword: "Qwen 3.8" }), false);
   assert.equal(isOfficialSource("https://www.kimi.ai/share/abc", kimi), false);
+  assert.equal(isOfficialSource("https://kimi.moonshot.cn/share/abc", kimi), false);
   assert.equal(isOfficialSource("https://www.kimi.ai/blog/kimi-k3-2-flash", kimi), true);
 });
 
