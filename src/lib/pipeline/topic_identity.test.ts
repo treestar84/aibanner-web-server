@@ -169,6 +169,14 @@ test("seriesKey는 패치와 시험판 번호만 지우고 정식 버전은 남�
   assert.notEqual(series("GPT-5"), series("GPT-6"));
 });
 
+test("숫자가 길게 이어진 제목도 바로 처리한다", () => {
+  const startedAt = performance.now();
+  for (const tail of ["1".repeat(5_000), "1.".repeat(5_000), "1-".repeat(5_000)]) {
+    parseTopicIdentity(`1-rc.${tail}x`);
+  }
+  assert.ok(performance.now() - startedAt < 1_000);
+});
+
 test("이름이 비어 있거나 기호뿐이어도 깨지지 않는다", () => {
   for (const name of ["", "   ", "?!", "🚀", "5.6"]) {
     assert.equal(typeof parseTopicIdentity(name).key, "string");

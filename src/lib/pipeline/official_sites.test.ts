@@ -25,6 +25,16 @@ test("pages people write themselves are never official", () => {
   assert.equal(isOfficialSource("https://ollama.com/blog/new", { keyword: "Ollama" }), true);
 });
 
+test("third-party pages under a company's domain are not official", () => {
+  assert.equal(isOfficialSource("https://apps.apple.com/us/app/x/id1", { keyword: "Apple Intelligence" }), false);
+  assert.equal(isOfficialSource("https://stocks.apple.com/abc", { keyword: "Apple Intelligence" }), false);
+  assert.equal(isOfficialSource("https://www.apple.com/newsroom/2026/12/x", { keyword: "Apple Intelligence" }), true);
+  assert.equal(isOfficialSource("https://cloud.tencent.com/developer/article/1", { keyword: "Tencent Hy4.1" }), false);
+  assert.equal(isOfficialSource("https://www.alibabacloud.com/blog/x", { keyword: "Qwen 3.8" }), false);
+  assert.equal(isOfficialSource("https://www.kimi.ai/share/abc", kimi), false);
+  assert.equal(isOfficialSource("https://www.kimi.ai/blog/kimi-k3-2-flash", kimi), true);
+});
+
 test("look-alike hosts, names and broken addresses are refused", () => {
   assert.equal(isOfficialSource("https://notopenai.com/x", { keyword: "OpenAI" }), false);
   assert.equal(isOfficialSource("https://openai.com.evil.example/x", { keyword: "OpenAI" }), false);
