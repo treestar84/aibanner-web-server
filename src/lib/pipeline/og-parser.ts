@@ -1,5 +1,5 @@
 import { safeFetchBytes, publicHttpUrl } from "../safe-fetch";
-import { load } from "cheerio";
+import { findOutermost, parseHtml } from "./html_page";
 import { recordDiagnostic, diagnosticFailure, type DiagnosticOutcome } from "./diagnostics";
 
 const DEFAULT_IMAGE = "/images/default-thumbnail.png";
@@ -21,14 +21,18 @@ export async function extractOgImage(url: string, fetchBytes = safeFetchBytes): 
     });
     const html = result.bytes.toString("utf8");
     url = result.url;
-    const $ = load(html);
+    const tags = findOutermost(parseHtml(html), ({ name }) => name === "meta" || name === "link");
+    const meta = (key: "property" | "name", value: string) =>
+      tags.find((tag) => tag.name === "meta" && tag.attribs[key] === value)?.attribs.content;
+    const link = (rel: string) =>
+      tags.find((tag) => tag.name === "link" && tag.attribs.rel?.toLowerCase() === rel)?.attribs.href;
 
     // 1차: og:image
-    const ogImage = $('meta[property="og:image"]').attr("content");
+    const ogImage = meta("property", "og:image");
     if (ogImage && isValidImageUrl(ogImage)) return observed(ogImage, "og");
 
     // 2차: twitter:image
-    const twitterImage = $('meta[name="twitter:image"]').attr("content");
+    const twitterImage = meta("name", "twitter:image");
     if (twitterImage && isValidImageUrl(twitterImage)) return observed(twitterImage, "twitter");
     if (ogImage?.startsWith("/") || twitterImage?.startsWith("/")) {
       recordDiagnostic("image_candidates", "skipped", { relativeImageCandidates: 1 });
@@ -36,8 +40,8 @@ export async function extractOgImage(url: string, fetchBytes = safeFetchBytes): 
 
     // 3차: favicon
     const faviconLink =
-      $('link[rel="icon"]').attr("href") ||
-      $('link[rel="shortcut icon"]').attr("href");
+      link("icon") ||
+      link("shortcut icon");
     if (faviconLink) {
       const absolute = toAbsoluteUrl(faviconLink, url);
       if (absolute && isValidImageUrl(absolute)) return observed(absolute, "favicon");

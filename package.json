@@ -20,9 +20,10 @@
     "@neondatabase/serverless": "^0.10.4",
     "@tavily/core": "^0.3.0",
     "@vercel/blob": "^2.8.0",
-    "cheerio": "^1.0.0",
+    "domhandler": "^6.0.1",
     "fflate": "0.8.3",
     "google-auth-library": "^11.0.2",
+    "htmlparser2": "^12.0.0",
     "ipaddr.js": "2.2.0",
     "mcp-handler": "1.1.0",
     "next": "15.5.29",
@@ -49,7 +50,7 @@
   "overrides": {
     "@modelcontextprotocol/sdk": "1.32.1",
     "postcss": "^8.5.23",
-    "postcss-selector-parser": "7.1.7",
+    "postcss-selector-parser": "7.2.1",
     "zod": "$zod"
   }
 }
