@@ -1,5 +1,5 @@
 import { safeFetchBytes, publicHttpUrl } from "../safe-fetch";
-import { findElements, parseHtml } from "./html_page";
+import { findOutermost, parseHtml } from "./html_page";
 import { recordDiagnostic, diagnosticFailure, type DiagnosticOutcome } from "./diagnostics";
 
 const DEFAULT_IMAGE = "/images/default-thumbnail.png";
@@ -21,15 +21,18 @@ export async function extractOgImage(url: string, fetchBytes = safeFetchBytes): 
     });
     const html = result.bytes.toString("utf8");
     url = result.url;
-    const document = parseHtml(html);
-    const attribute = (selector: string, name: string) => findElements(selector, document)[0]?.attribs[name];
+    const tags = findOutermost(parseHtml(html), ({ name }) => name === "meta" || name === "link");
+    const meta = (key: "property" | "name", value: string) =>
+      tags.find((tag) => tag.name === "meta" && tag.attribs[key] === value)?.attribs.content;
+    const link = (rel: string) =>
+      tags.find((tag) => tag.name === "link" && tag.attribs.rel?.toLowerCase() === rel)?.attribs.href;
 
     // 1차: og:image
-    const ogImage = attribute('meta[property="og:image"]', "content");
+    const ogImage = meta("property", "og:image");
     if (ogImage && isValidImageUrl(ogImage)) return observed(ogImage, "og");
 
     // 2차: twitter:image
-    const twitterImage = attribute('meta[name="twitter:image"]', "content");
+    const twitterImage = meta("name", "twitter:image");
     if (twitterImage && isValidImageUrl(twitterImage)) return observed(twitterImage, "twitter");
     if (ogImage?.startsWith("/") || twitterImage?.startsWith("/")) {
       recordDiagnostic("image_candidates", "skipped", { relativeImageCandidates: 1 });
@@ -37,8 +40,8 @@ export async function extractOgImage(url: string, fetchBytes = safeFetchBytes): 
 
     // 3차: favicon
     const faviconLink =
-      attribute('link[rel="icon"]', "href") ||
-      attribute('link[rel="shortcut icon"]', "href");
+      link("icon") ||
+      link("shortcut icon");
     if (faviconLink) {
       const absolute = toAbsoluteUrl(faviconLink, url);
       if (absolute && isValidImageUrl(absolute)) return observed(absolute, "favicon");

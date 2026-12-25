@@ -33,6 +33,13 @@ test("태그가 지나치게 깊게 겹친 페이지는 바로 포기한다", as
   assert.ok(Date.now() - startedAt < 3_000);
 });
 
+test("본문 태그가 수백 번 겹쳐도 같은 글을 한 번만 읽는다", () => {
+  const startedAt = Date.now();
+  const text = extractArticleText("<article>".repeat(500) + `<p>${PARAGRAPH} One.</p><p>${PARAGRAPH} Two.</p>` + "<p>x</p>".repeat(50_000));
+  assert.equal(text, `${PARAGRAPH} One.\n${PARAGRAPH} Two.`);
+  assert.ok(Date.now() - startedAt < 3_000);
+});
+
 test("본문이 너무 짧은 페이지는 읽지 못한 것으로 본다", () => {
   assert.equal(extractArticleText(page("<article><p>Please enable JavaScript to continue reading.</p></article>")), null);
 });
