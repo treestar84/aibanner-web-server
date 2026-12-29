@@ -44,7 +44,7 @@ import {
 import { readCommunitySection, readOlderCommunity } from "./community";
 import { buildMediaPack } from "./media";
 import { publishVerifiedCore } from "./publication";
-import { readRecentPodcasts } from "./podcast";
+import { podcastSection, readRecentPodcasts } from "./podcast";
 import { selectVideoPool } from "./video_pool";
 
 function trendItem(kw: Keyword, lang: "ko" | "en") {
@@ -370,46 +370,21 @@ export async function publishContentBundles() {
           promoUpdated || snapshot.updated_at_utc,
         ),
       };
-      for (const [index, name] of ["hotTopics", "podcast"].entries()) {
-        const source = aux[index];
+      const source = aux[0];
+      if (source.status === "fulfilled" && source.value?.version === 1 &&
+          Array.isArray(source.value.topics) && source.value.topics.length) {
+        const data = source.value;
+        const topics = (data.topics as unknown[]).slice(0, 20);
         try {
-          if (source.status !== "fulfilled")
-            throw new Error("Auxiliary source unavailable");
-          const data = source.value;
-          if (name === "hotTopics") {
-            if (
-              data.version !== 1 ||
-              !Array.isArray(data.topics) ||
-              !data.topics.length
-            )
-              throw new Error("Invalid hot topic source");
-            const topics = data.topics.slice(0, 20);
-            sections[name] = makeSection(
-              { ...data, topics, count: topics.length },
-              String(data.generated_at),
-            );
-          } else {
-            if (
-              data.status !== "ready" ||
-              Number(data.source_count) < 7 ||
-              typeof data.audio_url !== "string" ||
-              !data.audio_url.startsWith("https://") ||
-              Number(data.duration_seconds) <= 0
-            )
-              throw new Error("Unplayable podcast source");
-            sections[name] = makeSection(
-              {
-                latest: data,
-                recent: recentPodcasts.length ? recentPodcasts : [data],
-              },
-              String(data.generated_at),
-            );
-          }
+          sections.hotTopics = makeSection({ ...data, topics, count: topics.length }, String(data.generated_at));
         } catch {
-          if (old.core?.sections[name])
-            sections[name] = { ...old.core.sections[name], status: "carried" };
+          // Invalid source time. Reuse the previous copy below.
         }
       }
+      if (!sections.hotTopics && old.core?.sections.hotTopics)
+        sections.hotTopics = { ...old.core.sections.hotTopics, status: "carried" };
+      const podcast = podcastSection(recentPodcasts, old.core?.sections.podcast);
+      if (podcast) sections.podcast = podcast;
       const core: ContentCore = { schema: 1, lang, sections };
       const packed = packCore(core);
       if (packed.bytes.length > 250 * 1024)

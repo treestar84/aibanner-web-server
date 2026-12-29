@@ -1,82 +1,77 @@
+import { z } from "zod";
+import { makeSection, type ContentSection } from "./contract";
+
 type Metadata = Record<string, unknown>;
-export function buildRecentPodcasts(
-  latest: Metadata,
-  objects: Metadata[],
-): Metadata[] {
-  const byDate = new Map<string, Metadata>();
-  const last = Date.parse(String(latest.date));
-  for (const object of objects) {
-    const name = String(object.name ?? "");
-    const match =
-      /^podcasts\/(\d{4})\/(\d{2})\/(\d{2})\/podcast-\d{4}-\d{2}-\d{2}-[^/]+\.mp3$/.exec(
-        name,
-      );
-    if (!match || Number(object.size) <= 0) continue;
-    const date = `${match[1]}-${match[2]}-${match[3]}`;
-    const days = (last - Date.parse(date)) / 86400000;
-    if (!Number.isFinite(days) || days < 0 || days >= 7) continue;
-    const old = byDate.get(date);
-    if (
-      !old ||
-      Date.parse(String(object.updated)) > Date.parse(String(old.updated))
-    )
-      byDate.set(date, object);
-  }
-  const url = new URL(String(latest.audio_url));
-  const bucket = url.pathname.split("/")[1];
-  const episodes: Metadata[] = [latest];
-  for (const [date, object] of byDate) {
-    const name = String(object.name);
-    const episodeId = name
-      .split("/")
-      .at(-1)!
-      .replace(/\.mp3$/, "");
-    if (episodeId === latest.episode_id) continue;
-    episodes.push({
-      ...latest,
-      date,
-      episode_id: episodeId,
-      title: `오늘의 AI 뉴스 토크 - ${date}`,
-      audio_url: new URL(`/${bucket}/${name}`, url).toString(),
-      size_bytes: Number(object.size),
-    });
-  }
-  return episodes
-    .sort((a, b) => String(b.date).localeCompare(String(a.date)))
-    .slice(0, 7);
+const podcastIndex = "https://ainews-amber.vercel.app/podcasts/index.json";
+const bucket = "https://storage.googleapis.com/vibenow-podcasts-ai-news-458516";
+const timestamp = z.iso.datetime({ offset: true });
+const episode = z.object({
+  status: z.literal("ready"),
+  source_count: z.number().int().min(3).max(20),
+  duration_seconds: z.number().int().positive(),
+  date: z.iso.date(),
+  generated_at: timestamp,
+  episode_id: z.string().regex(/^podcast-\d{4}-\d{2}-\d{2}-[a-f0-9]{12}$/),
+  audio_url: z.string(),
+  cdn_url: z.string().optional(),
+  expires_at: timestamp.nullish(),
+});
+
+export function isPlayablePodcast(value: unknown, now = new Date()): value is z.infer<typeof episode> & Metadata {
+  const parsed = episode.safeParse(value);
+  if (!parsed.success) return false;
+  const data = parsed.data;
+  const today = new Date(+now + 9 * 3_600_000).toISOString().slice(0, 10);
+  const url = bucket + "/podcasts/" + data.date.replaceAll("-", "/") + "/" + data.episode_id + ".mp3";
+  return data.date <= today && Date.parse(data.generated_at) <= +now &&
+    (!data.expires_at || Date.parse(data.expires_at) > +now) &&
+    data.episode_id.startsWith("podcast-" + data.date + "-") &&
+    data.audio_url === url && (data.cdn_url ?? url) === url;
 }
-/** 기존 앱의 GCS 목록 조회를 발행 시 1회로 옮긴다. 음원 GET은 실행하지 않는다. */
+
+export function buildRecentPodcasts(latest: Metadata, records: unknown[], now = new Date()): Metadata[] {
+  if (!isPlayablePodcast(latest, now)) return [];
+  const byDate = new Map<string, Metadata>([[latest.date, latest]]);
+  for (const item of records) {
+    if (!isPlayablePodcast(item, now) || item.date >= latest.date) continue;
+    const previous = byDate.get(item.date);
+    if (!previous || Date.parse(item.generated_at) > Date.parse(String(previous.generated_at))) {
+      byDate.set(item.date, item);
+    }
+  }
+  return [...byDate.values()].sort((a, b) => String(b.date).localeCompare(String(a.date))).slice(0, 7);
+}
+
 export async function readRecentPodcasts(
   latest: Metadata,
   read: (url: string) => Promise<Metadata>,
+  now = new Date(),
 ): Promise<Metadata[]> {
+  if (!isPlayablePodcast(latest, now)) return [];
   try {
-    const audio = new URL(String(latest.audio_url));
-    const date = String(latest.date);
-    const bucket = audio.pathname.split("/")[1];
-    if (
-      audio.protocol !== "https:" ||
-      audio.hostname !== "storage.googleapis.com" ||
-      !bucket ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(date)
-    )
-      return [latest];
-    const recentDate = new Date(Date.parse(date) - 6 * 86400000)
-      .toISOString()
-      .slice(0, 10);
-    const months = [...new Set([date.slice(0, 7), recentDate.slice(0, 7)])];
-    const results = await Promise.all(
-      months.map((month) =>
-        read(
-          `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket)}/o?prefix=${encodeURIComponent(`podcasts/${month.replace("-", "/")}/`)}&maxResults=80`,
-        ),
-      ),
-    );
-    const objects = results.flatMap((result) =>
-      Array.isArray(result.items) ? (result.items as Metadata[]) : [],
-    );
-    return buildRecentPodcasts(latest, objects);
+    const index = await read(podcastIndex);
+    if (index.schema_version === 1 && Array.isArray(index.episodes)) {
+      return buildRecentPodcasts(latest, index.episodes, now);
+    }
   } catch {
-    return [latest];
+    // Index availability is independent of the latest verified broadcast.
   }
+  return [latest];
+}
+
+export function podcastSection(
+  recent: Metadata[], previous?: ContentSection, now = new Date(),
+): ContentSection | undefined {
+  const fresh = recent[0];
+  const old = previous?.data.latest;
+  const usable = isPlayablePodcast(fresh, now);
+  if (previous && isPlayablePodcast(old, now) &&
+      (!usable || old.date > fresh.date || (old.date === fresh.date &&
+        Date.parse(old.generated_at) > Date.parse(fresh.generated_at)))) {
+    const records = Array.isArray(previous.data.recent) ? previous.data.recent : [];
+    return { ...makeSection({ latest: old, recent: buildRecentPodcasts(old, records, now) },
+      old.generated_at), status: "carried" };
+  }
+  if (!usable) return undefined;
+  return makeSection({ latest: fresh, recent: buildRecentPodcasts(fresh, recent, now) }, fresh.generated_at);
 }
