@@ -1,4 +1,7 @@
+import { setTimeout as wait } from "node:timers/promises";
 import Parser from "rss-parser";
+import { readLimitedBody } from "../safe-fetch";
+import { toSafeYouTubeMetadataUrl } from "../youtube-video-type";
 import type { RssItem } from "./rss";
 import { collectParts, type SourceReport } from "./source_report";
 
@@ -9,12 +12,12 @@ interface YouTubeChannel {
   name: string;
 }
 
-const YOUTUBE_CHANNELS: YouTubeChannel[] = [
+export const YOUTUBE_CHANNELS: readonly YouTubeChannel[] = [
   // ── AI 기업 공식 채널 ──────────────────────────────────────────────────────
   { channelId: "UCXZCJLdBC09xxGZ6gcdrc6A", name: "OpenAI" },
   { channelId: "UCrDwWp7EBBv4NwvScIpBDOA", name: "Anthropic" },
   { channelId: "UCP7jMXSY2xbc3KCAE0MHQ-A", name: "Google DeepMind" },
-  { channelId: "UC8butISFwT-Wl7EV0hUK0BQ", name: "GitHub" },
+  { channelId: "UC7c3Kb6jYCRj4JOHHZTxKsQ", name: "GitHub" },
   // ── AI 뉴스/분석 영어 ─────────────────────────────────────────────────────
   { channelId: "UChpleBmo18P08aKCIgti38g", name: "Matt Wolfe" },
   { channelId: "UCqcbQf6yw5KzRoDDcZ_wBSw", name: "Wes Roth" },
@@ -24,9 +27,9 @@ const YOUTUBE_CHANNELS: YouTubeChannel[] = [
   { channelId: "UCXZFVVCFahewxr3est7aT7Q", name: "McKay Wrigley" },
   { channelId: "UCsBjURrPoezykLs9EqgamOA", name: "Fireship" },
   { channelId: "UCHhYXsLBEVVnbvsq57n1MTQ", name: "The AI Advantage" },
-  { channelId: "UCjqXiO67iUfqD5RppPXIqqg", name: "World of AI" },
-  { channelId: "UCOXRjenlq9PmlTqd_JhAbMQ", name: "EricWTech" },
-  { channelId: "UCw_B1AMdUph-BVZ2ZC6do7A", name: "Evan Does AI" },
+  { channelId: "UCjqXiO67iUfqD5RppPXIqqg", name: "The World of AI" },
+  { channelId: "UCOXRjenlq9PmlTqd_JhAbMQ", name: "Eric Tech" },
+  { channelId: "UCw_B1AMdUph-BVZ2ZC6do7A", name: "EvanDoesTech" },
   // ── 한국어 AI 개발 ────────────────────────────────────────────────────────
   { channelId: "UCt2wAAXgm87ACiQnDHQEW6Q", name: "테디노트 TeddyNote" },
   { channelId: "UCQNE2JmbasNYbjGAcuBiRRg", name: "조코딩 JoCoding" },
@@ -42,52 +45,91 @@ const YOUTUBE_CHANNELS: YouTubeChannel[] = [
 
 // ─── Parser ──────────────────────────────────────────────────────────────────
 
-const parser = new Parser({
-  timeout: 8000,
-  headers: {
-    "User-Agent": "Mozilla/5.0 (compatible; AI-Trend-Widget/1.0)",
+type ChannelFields = { "yt:channelId"?: string };
+type VideoFields = ChannelFields & { "yt:videoId"?: string; published?: string };
+const parser = new Parser<ChannelFields, VideoFields>({
+  customFields: {
+    feed: ["yt:channelId"],
+    item: ["yt:channelId", "yt:videoId", "published"],
   },
 });
 
-function buildFeedUrl(channelId: string): string {
-  return `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
+async function fetchFeed(channelId: string, deadline: AbortSignal): Promise<string> {
+  const url = new URL("https://www.youtube.com/feeds/videos.xml");
+  url.searchParams.set("channel_id", channelId);
+  const signal = AbortSignal.any([deadline, AbortSignal.timeout(8000)]);
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    const response = await fetch(url, {
+      headers: { "User-Agent": "VibeNow/1.0", Accept: "application/atom+xml, application/xml" },
+      redirect: "error", cache: "no-store", signal,
+    });
+    if (response.ok) return (await readLimitedBody(response, 1024 * 1024)).toString("utf8");
+    await response.body?.cancel();
+    // 503만 한 번 더 시도한다. 서버가 긴 대기를 요청하면 다음 회차에 수집한다.
+    if (attempt === 0 && response.status === 503) {
+      const retry = response.headers.get("retry-after")?.trim();
+      const ms = !retry ? 350 : /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
+      if (Number.isFinite(ms) && ms <= 1500) {
+        await wait(Math.max(350, ms), undefined, { signal });
+        continue;
+      }
+    }
+    throw new Error(`YouTube feed HTTP ${response.status}`);
+  }
 }
 
 async function fetchChannel(
-  channel: YouTubeChannel,
-  cutoff: Date
+  channel: YouTubeChannel, cutoff: number, now: number, deadline: AbortSignal,
 ): Promise<RssItem[]> {
-  const feed = await parser.parseURL(buildFeedUrl(channel.channelId));
-
-  return feed.items
-    .filter((item) => {
-      const dateStr = item.pubDate ?? item.isoDate;
-      const pubDate = dateStr ? new Date(dateStr) : null;
-      return pubDate && pubDate > cutoff && item.title && item.link;
-    })
-    .map((item) => {
-      const dateStr = item.pubDate ?? item.isoDate;
-      return {
-        title: (item.title ?? "").trim(),
-        link: item.link ?? "",
-        publishedAt: new Date(dateStr!),
-        summary: (item.contentSnippet ?? item.content ?? "").slice(0, 500),
-        sourceDomain: "youtube.com",
-        feedTitle: `YouTube: ${channel.name}`,
-        tier: "COMMUNITY" as const,
-        lang: channel.name.match(/[가-힣]/) ? "ko" : "en",
-      };
+  const feed = await parser.parseString(await fetchFeed(channel.channelId, deadline));
+  const id = feed["yt:channelId"];
+  // Atom 헤더는 UC 접두사를 생략할 수 있다. 영상별 ID는 접두사를 포함한다.
+  if (id !== channel.channelId && id !== channel.channelId.slice(2)) {
+    throw new Error("YouTube channel ID mismatch");
+  }
+  const name = (typeof feed.title === "string" && feed.title.trim()) || channel.name;
+  const items: RssItem[] = [];
+  let valid = 0;
+  for (const item of feed.items) {
+    const videoId = item["yt:videoId"];
+    const link = toSafeYouTubeMetadataUrl(item.link ?? "");
+    const title = typeof item.title === "string" ? item.title.trim() : "";
+    // 수정 시각만 있는 오래된 영상이 새 소식으로 올라가지 않게 한다.
+    const published = Date.parse(item.published ?? "");
+    if (item["yt:channelId"] !== channel.channelId || !videoId || !/^[\w-]{11}$/.test(videoId) ||
+        !link || !link.endsWith(videoId) || !title || !Number.isFinite(published) || published > now) continue;
+    valid++;
+    if (published <= cutoff) continue;
+    items.push({
+      title, link, publishedAt: new Date(published),
+      summary: (item.contentSnippet ?? item.content ?? "").slice(0, 500),
+      sourceDomain: "youtube.com",
+      feedTitle: `YouTube: ${name}`,
+      tier: "COMMUNITY",
+      lang: /[가-힣]/.test(channel.name) ? "ko" : "en",
     });
+  }
+  if (feed.items.length && !valid) throw new Error("No valid YouTube videos");
+  return items;
 }
 
-// ─── Public API ──────────────────────────────────────────────────────────────
-
 export async function collectYoutubeItems(windowHours = 72): Promise<SourceReport> {
-  const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000);
-  return collectParts(
+  const now = Date.now();
+  const cutoff = now - windowHours * 3_600_000;
+  const deadline = AbortSignal.timeout(15_000);
+  const successfulChannels: { channelId: string; count: number; latest: string | null }[] = [];
+  const report = await collectParts(
     YOUTUBE_CHANNELS.map((channel) => ({
       name: channel.name,
-      collect: () => fetchChannel(channel, cutoff),
-    }))
+      collect: async () => {
+        const items = await fetchChannel(channel, cutoff, now, deadline);
+        const latest = items.length ? new Date(Math.max(...items.map(item => +item.publishedAt))).toISOString() : null;
+        successfulChannels.push({ channelId: channel.channelId, count: items.length, latest });
+        return items;
+      },
+    })),
+    { concurrency: 4 },
   );
+  return { ...report, successfulChannels };
 }

@@ -80,7 +80,7 @@ export async function safeFetchBytes(
     headers?: Record<string, string>;
     contentTypes?: string[];
   } = {},
-): Promise<{ bytes: Buffer; contentType: string; url: string }> {
+): Promise<{ bytes: Buffer; contentType: string; url: string; status?: number }> {
   let url = publicHttpUrl(raw);
   const agent = new Agent({
     connect: {
@@ -119,7 +119,7 @@ export async function safeFetchBytes(
             headers: Object.fromEntries(
               Object.entries(options.headers).filter(
                 ([key]) =>
-                  !["authorization", "cookie"].includes(key.toLowerCase()),
+                  !["authorization", "cookie", "apikey", "x-api-key", "proxy-authorization"].includes(key.toLowerCase()),
               ),
             ),
           };
@@ -147,6 +147,7 @@ export async function safeFetchBytes(
           options.maxBytes ?? 2 * 1024 * 1024,
         ),
         contentType,
+        status: response.status,
         url: url.href,
       };
     }

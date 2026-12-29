@@ -1,4 +1,4 @@
-import { safeFetchBytes } from "../safe-fetch";
+import { publicHttpUrl, safeFetchBytes } from "../safe-fetch";
 import Parser from "rss-parser";
 import type { KeywordBoostSource } from "./keyword_boost_policy";
 import { collectParts, type SourceReport } from "./source_report";
@@ -134,19 +134,10 @@ export const RSS_FEEDS: RssFeedConfig[] = [
 
 // ─── Parser ───────────────────────────────────────────────────────────────────
 
-// 일부 호스트(우아한형제들 403 / 네이버 D2 406)는 generic UA에 응답 거부.
-// Browser-like UA + 명시적 Accept 헤더로 차단을 우회한다.
-const parser = new Parser({
-  timeout: 8000,
-  headers: {
-    "User-Agent":
-      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    Accept:
-      "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5",
-  },
-  customFields: {
-    item: [["media:thumbnail", "mediaThumbnail"]],
-  },
+// rss-parser는 기본 guid에서 isPermaLink 속성을 제거한다. 원본 속성도 함께 읽는다.
+type RssMetadata = { rawGuid?: { $?: { isPermaLink?: string } }[] };
+const parser = new Parser<Record<string, unknown>, RssMetadata>({
+  customFields: { item: [["guid", "rawGuid", { keepArray: true }]] },
 });
 
 export function extractDomain(url: string): string {
@@ -166,8 +157,15 @@ export function parseRssPublishedAt(
   raw: string | undefined,
   config: Pick<RssFeedConfig, "assumedTimezoneOffset">
 ): Date | null {
-  const value = raw?.trim();
-  if (!value) return null;
+  if (typeof raw !== "string") return null;
+  const value = raw.trim();
+  if (!value || /^\d+$/.test(value)) return null;
+  // Date는 2월 30일을 3월로 이월하므로 숫자형 날짜의 달력도 확인한다.
+  const calendarDay = /^\d{4}-\d{2}-\d{2}/.exec(value)?.[0];
+  if (calendarDay) {
+    const day = new Date(calendarDay);
+    if (!Number.isFinite(day.getTime()) || !day.toISOString().startsWith(calendarDay)) return null;
+  }
 
   const isNaiveNumericTimestamp =
     /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?$/.test(value);
@@ -205,50 +203,93 @@ function sanitizeXml(xml: string): string {
 /** 이보다 오래 새 글이 없는 피드는 멈춘 것으로 보고 로그에 남긴다. */
 const STALE_FEED_DAYS = 60;
 
-async function parseFeed(xml: string) {
+/** 점검 명령과 실제 수집은 다운로드 한도, XML 복구, 유효일·주소 판정을 공유한다. */
+export async function downloadRssFeed(url: string, timeoutMs = 8000, fetcher = safeFetchBytes) {
+  const started = Date.now();
+  const download = (limit: number) => fetcher(url, {
+    headers: FETCH_HEADERS, timeoutMs: limit, maxBytes: 5 * 1024 * 1024,
+  });
   try {
-    return await parser.parseString(xml);
+    return { ...await download(timeoutMs), retried: false };
   } catch (error) {
-    // 1차 sanitize 후 재시도
-    return parser.parseString(sanitizeXml(xml)).catch(() => {
-      throw new Error(`parse failed: ${(error as Error).message}`);
-    });
+    // 일시적으로 끊어진 연결만 전체 제한 시간 안에서 한 번 더 시도한다.
+    const cause = error instanceof Error ? error.cause : null;
+    const code = cause && typeof cause === "object" && "code" in cause ? cause.code : undefined;
+    const remaining = timeoutMs - (Date.now() - started);
+    if (remaining < 500 || (code !== "ECONNRESET" && code !== "UND_ERR_SOCKET")) throw error;
+    return { ...await download(remaining), retried: true };
   }
 }
 
-async function fetchFeed(config: RssFeedConfig, cutoff: Date): Promise<RssItem[]> {
-  const { bytes } = await safeFetchBytes(config.url, {
-    headers: FETCH_HEADERS, timeoutMs: 8000, maxBytes: 5 * 1024 * 1024,
-  });
-  const feed = await parseFeed(bytes.toString("utf8"));
-
-  // raw pubDate를 먼저 사용해야 rss-parser가 호스트 TZ로 만든 isoDate를 보정하지 않는다.
-  const dated = feed.items.flatMap((item) => {
-    const publishedAt = parseRssPublishedAt(item.pubDate ?? item.isoDate, config);
-    return publishedAt ? [{ item, publishedAt }] : [];
-  });
-  if (dated.length === 0) {
-    throw new Error(feed.items.length === 0 ? "feed has no posts" : "posts have no dates");
-  }
-  const newest = Math.max(...dated.map(({ publishedAt }) => publishedAt.getTime()));
-  if (Date.now() - newest > STALE_FEED_DAYS * 86_400_000) {
-    throw new Error(`no new post since ${new Date(newest).toISOString().slice(0, 10)}`);
+export async function parseRssFeed(xml: string, config: RssFeedConfig, now = new Date()) {
+  let feed: Awaited<ReturnType<typeof parser.parseString>>;
+  let sanitized = false;
+  try {
+    feed = await parser.parseString(xml);
+  } catch (error) {
+    feed = await parser.parseString(sanitizeXml(xml)).catch(() => {
+      throw new Error(`parse failed: ${(error as Error).message}`);
+    });
+    sanitized = true;
   }
 
-  return dated.flatMap(({ item, publishedAt }) => {
-    if (publishedAt <= cutoff || !item.title || !item.link) return [];
-    return [{
-      title: item.title.trim(),
-      link: item.link,
+  let missingDateItems = 0;
+  let invalidDateItems = 0;
+  let futureItems = 0;
+  let invalidContentItems = 0;
+  let permalinkItems = 0;
+  const items: RssItem[] = [];
+  for (const item of feed.items) {
+    // AI타임스 등은 rss-parser가 호스트 TZ로 변환한 isoDate보다 원본 pubDate를 먼저 쓴다.
+    const raw = item.pubDate ?? item.isoDate;
+    if (!raw) { missingDateItems++; continue; }
+    const publishedAt = parseRssPublishedAt(raw, config);
+    if (!publishedAt) { invalidDateItems++; continue; }
+    if (publishedAt > now) { futureItems++; continue; }
+    const title = typeof item.title === "string" ? item.title.trim() : "";
+    const rawLink = typeof item.link === "string" ? item.link.trim() : "";
+    // TLDR AI는 일반 link 대신 영구 주소임을 명시한 guid만 준다.
+    const permalink = item.rawGuid?.[0]?.$?.isPermaLink === "true" ? item.guid : null;
+    const target = rawLink || permalink;
+    if (!title || typeof target !== "string") { invalidContentItems++; continue; }
+    let link: URL;
+    try {
+      link = publicHttpUrl(target.trim());
+    } catch {
+      invalidContentItems++;
+      continue;
+    }
+    if (!rawLink) permalinkItems++;
+    const summary = item.contentSnippet ?? item.content ?? item.summary ?? "";
+    items.push({
+      title,
+      link: link.href,
       publishedAt,
-      summary: config.keywordBoostSource ? "" : (item.contentSnippet ?? item.content ?? item.summary ?? "").slice(0, 500),
+      summary: config.keywordBoostSource || typeof summary !== "string" ? "" : summary.slice(0, 500),
       ...(config.keywordBoostSource ? { keywordBoostSource: config.keywordBoostSource } : {}),
-      sourceDomain: extractDomain(item.link),
+      sourceDomain: extractDomain(link.href),
       feedTitle: config.title,
       tier: config.tier,
       lang: config.lang ?? "en",
-    }];
-  });
+    });
+  }
+  return {
+    items, sanitized, totalItems: feed.items.length, missingDateItems,
+    invalidDateItems, futureItems, invalidContentItems, permalinkItems,
+  };
+}
+
+async function fetchFeed(config: RssFeedConfig, cutoff: Date): Promise<RssItem[]> {
+  const { bytes } = await downloadRssFeed(config.url);
+  const { items, totalItems } = await parseRssFeed(bytes.toString("utf8"), config);
+  if (!items.length) {
+    throw new Error(totalItems === 0 ? "feed has no posts" : "no valid dated posts");
+  }
+  const newest = items.reduce((t, item) => Math.max(t, item.publishedAt.getTime()), 0);
+  if (Date.now() - newest > STALE_FEED_DAYS * 86_400_000) {
+    throw new Error(`no new post since ${new Date(newest).toISOString().slice(0, 10)}`);
+  }
+  return items.filter(({ publishedAt }) => publishedAt > cutoff);
 }
 
 export async function collectRssItems(
@@ -257,6 +298,7 @@ export async function collectRssItems(
 ): Promise<SourceReport> {
   const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000);
   return collectParts(
-    feeds.map((feed) => ({ name: feed.title, collect: () => fetchFeed(feed, cutoff) }))
+    feeds.map((feed) => ({ name: feed.title, collect: () => fetchFeed(feed, cutoff) })),
+    { concurrency: 10 },
   );
 }

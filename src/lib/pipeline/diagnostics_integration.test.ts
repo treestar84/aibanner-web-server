@@ -30,7 +30,11 @@ test("OG instrumentation preserves chosen URLs and one fetch with diagnostics of
     for (const [html, expected] of [
       ['<meta property="og:image" content="https://example.com/photo.jpg">', "https://example.com/photo.jpg"],
       ['<meta name="twitter:image" content="https://example.com/twitter.jpg">', "https://example.com/twitter.jpg"],
-      ['<meta property="og:image" content="/photo.jpg"><link rel="icon" href="/favicon.ico">', "https://example.com/favicon.ico"],
+      ['<meta property="og:image" content="/photo.jpg"><link rel="icon" href="/favicon.ico">', "https://example.com/photo.jpg"],
+      ['<meta name="twitter:image" content="//cdn.example.com/cover.png">', "https://cdn.example.com/cover.png"],
+      ['<meta property="og:image" content="http://127.0.0.1/a"><link rel="icon" href="/favicon.ico">', "https://example.com/favicon.ico"],
+      ['<meta property="og:image" content="data:image/png,abc"><meta property="og:image" content="ok.png">', "https://example.com/ok.png"],
+      ['<meta property="og:image" content=" "><link rel="icon" href="#">', "/images/default-thumbnail.png"],
       ["<html></html>", "/images/default-thumbnail.png"],
     ]) {
       const results: unknown[] = [];
@@ -170,4 +174,12 @@ test("summary fallback is preserved when the provider rejects with diagnostics o
     OpenAI.prototype.post = originalPost;
     restoreEnv("OPENAI_API_KEY", previousKey);
   }
+});
+
+test("상대 대표 이미지는 최종 응답 경로를 기준으로 해석한다", async () => {
+  const image = await extractOgImage("https://short.example.com/start", async () => ({
+    bytes: Buffer.from('<meta property="og:image" content="../cover.jpg">'),
+    contentType: "text/html", url: "https://example.com/news/2026/story",
+  }));
+  assert.equal(image, "https://example.com/news/cover.jpg");
 });

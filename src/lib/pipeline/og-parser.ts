@@ -1,3 +1,7 @@
+import { z } from "zod";
+import type { Element } from "domhandler";
+import { mapWithConcurrency } from "./concurrency";
+import { knownPublicationTime } from "./source_publication_time";
 import { safeFetchBytes, publicHttpUrl } from "../safe-fetch";
 import { findOutermost, parseHtml } from "./html_page";
 import { recordDiagnostic, diagnosticFailure, type DiagnosticOutcome } from "./diagnostics";
@@ -5,11 +9,42 @@ import { recordDiagnostic, diagnosticFailure, type DiagnosticOutcome } from "./d
 const DEFAULT_IMAGE = "/images/default-thumbnail.png";
 const FETCH_TIMEOUT_MS = 5000;
 
-export async function extractOgImage(url: string, fetchBytes = safeFetchBytes): Promise<string> {
+interface ArticleMetadata {
+  imageUrl: string;
+  publishedAt: string | null;
+}
+
+const dateTime = z.iso.datetime({ offset: true });
+const publicationKeys = new Set(["article:published_time", "published_time", "datepublished"]);
+
+/** 원문 자체의 발행 시각만 사용한다. 수정일, 본문 속 다른 글, 로그인 리디렉션은 제외한다. */
+function publicationTime(tags: Element[], requested: string, resolved: string): string | null {
+  const identity = (raw: string) => {
+    const url = new URL(raw);
+    return url.host.replace(/^www\./, "") + url.pathname.replace(/\/$/, "") + url.search;
+  };
+  if (identity(requested) !== identity(resolved)) return null;
+  const times = new Set<string>();
+  for (const tag of tags) {
+    const parent = tag.parent;
+    if (tag.name !== "meta" || !parent || !("name" in parent) || parent.name !== "head") continue;
+    const key = tag.attribs.property ?? tag.attribs.name ?? tag.attribs.itemprop;
+    if (!key || !publicationKeys.has(key.trim().toLowerCase())) continue;
+    const value = tag.attribs.content?.trim().replace(/([+-]\d{2})(\d{2})$/, "$1:$2");
+    if (!value || !dateTime.safeParse(value).success) continue;
+    const time = knownPublicationTime(value);
+    if (!time) return null;
+    times.add(time);
+  }
+  return times.size === 1 ? [...times][0] : null;
+}
+
+export async function extractArticleMetadata(url: string, fetchBytes = safeFetchBytes): Promise<ArticleMetadata> {
+  let publishedAt: string | null = null;
   const diagnosticStarted = Date.now();
-  const observed = (image: string, outcome: DiagnosticOutcome, maxHttpStatus?: number): string => {
+  const observed = (image: string, outcome: DiagnosticOutcome, maxHttpStatus?: number): ArticleMetadata => {
     recordDiagnostic("image", outcome, { requestCount: 1, durationMs: Date.now() - diagnosticStarted, ...(maxHttpStatus ? { maxHttpStatus } : {}) });
-    return image;
+    return { imageUrl: image, publishedAt };
   };
   try {
     const result = await fetchBytes(url, {
@@ -20,31 +55,26 @@ export async function extractOgImage(url: string, fetchBytes = safeFetchBytes): 
       },
     });
     const html = result.bytes.toString("utf8");
-    url = result.url;
     const tags = findOutermost(parseHtml(html), ({ name }) => name === "meta" || name === "link");
-    const meta = (key: "property" | "name", value: string) =>
-      tags.find((tag) => tag.name === "meta" && tag.attribs[key] === value)?.attribs.content;
-    const link = (rel: string) =>
-      tags.find((tag) => tag.name === "link" && tag.attribs.rel?.toLowerCase() === rel)?.attribs.href;
-
-    // 1차: og:image
-    const ogImage = meta("property", "og:image");
-    if (ogImage && isValidImageUrl(ogImage)) return observed(ogImage, "og");
-
-    // 2차: twitter:image
-    const twitterImage = meta("name", "twitter:image");
-    if (twitterImage && isValidImageUrl(twitterImage)) return observed(twitterImage, "twitter");
-    if (ogImage?.startsWith("/") || twitterImage?.startsWith("/")) {
-      recordDiagnostic("image_candidates", "skipped", { relativeImageCandidates: 1 });
+    publishedAt = publicationTime(tags, url, result.url);
+    url = result.url;
+    // 상대 경로는 리다이렉트가 끝난 문서 기준으로 해석하고, 첫 번째 유효한 후보를 고른다.
+    for (const [tagName, outcome] of [["og:image", "og"], ["twitter:image", "twitter"]] as const) {
+      for (const tag of tags) {
+        if (tag.name !== "meta" || (tag.attribs.property ?? tag.attribs.name)?.toLowerCase() !== tagName) continue;
+        const href = tag.attribs.content?.trim();
+        const image = resolveImage(href, url);
+        if (!image) continue;
+        if (href && !/^https?:/i.test(href)) {
+          recordDiagnostic("image_candidates", "ok", { relativeImageCandidates: 1 });
+        }
+        return observed(image, outcome);
+      }
     }
-
-    // 3차: favicon
-    const faviconLink =
-      link("icon") ||
-      link("shortcut icon");
-    if (faviconLink) {
-      const absolute = toAbsoluteUrl(faviconLink, url);
-      if (absolute && isValidImageUrl(absolute)) return observed(absolute, "favicon");
+    for (const tag of tags) {
+      if (tag.name !== "link" || !tag.attribs.rel?.toLowerCase().split(/\s+/).includes("icon")) continue;
+      const icon = resolveImage(tag.attribs.href?.trim(), url);
+      if (icon) return observed(icon, "favicon");
     }
 
     return observed(DEFAULT_IMAGE, "default");
@@ -53,39 +83,28 @@ export async function extractOgImage(url: string, fetchBytes = safeFetchBytes): 
   }
 }
 
-function isValidImageUrl(url: string): boolean {
+function resolveImage(href: string | undefined, base: string): string | null {
+  if (!href || href.startsWith("#") || /^(?:null|undefined)$/i.test(href)) return null;
   try {
-    publicHttpUrl(url);
-    return true;
+    const image = publicHttpUrl(new URL(href, base).href);
+    return image.href === base ? null : image.href;
   } catch {
-    return false;
+    return null;
   }
 }
 
-function toAbsoluteUrl(href: string, base: string): string {
-  try {
-    return new URL(href, base).href;
-  } catch {
-    return "";
-  }
+export async function extractOgImage(url: string, fetchBytes = safeFetchBytes): Promise<string> {
+  return (await extractArticleMetadata(url, fetchBytes)).imageUrl;
 }
 
-// 여러 URL을 병렬로 처리 (concurrency 제한)
-export async function batchExtractOgImages(
-  urls: string[],
-  concurrency = 5
-): Promise<Map<string, string>> {
-  const result = new Map<string, string>();
-  const chunks: string[][] = [];
-
-  for (let i = 0; i < urls.length; i += concurrency) {
-    chunks.push(urls.slice(i, i + concurrency));
-  }
-
-  for (const chunk of chunks) {
-    const images = await Promise.all(chunk.map((url) => extractOgImage(url)));
-    chunk.forEach((url, i) => result.set(url, images[i]));
-  }
-
-  return result;
+export async function batchExtractArticleMetadata(
+  urls: readonly string[], concurrency = 5, fetchBytes = safeFetchBytes,
+): Promise<Map<string, ArticleMetadata>> {
+  const unique = [...new Set(urls)];
+  const results = await mapWithConcurrency(unique, concurrency, (url) => extractArticleMetadata(url, fetchBytes));
+  const byUrl = new Map<string, ArticleMetadata>();
+  results.forEach((result, i) => {
+    if (result.status === "fulfilled") byUrl.set(unique[i], result.value);
+  });
+  return byUrl;
 }

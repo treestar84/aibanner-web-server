@@ -16,11 +16,11 @@ const METRICS = new Set([
 ]);
 
 export type DiagnosticOutcome =
-  | "ok" | "empty" | "skipped" | "disabled" | "reused" | "fallback"
+  | "ok" | "empty" | "partial" | "skipped" | "disabled" | "reused" | "fallback"
   | "failure" | "quota" | "rate_limit" | "http_error" | "invalid_response"
   | "timeout" | "network_error" | "og" | "twitter" | "favicon" | "default";
 const OUTCOMES = new Set<DiagnosticOutcome>([
-  "ok", "empty", "skipped", "disabled", "reused", "fallback", "failure",
+  "ok", "empty", "partial", "skipped", "disabled", "reused", "fallback", "failure",
   "quota", "rate_limit", "http_error", "invalid_response", "timeout",
   "network_error", "og", "twitter", "favicon", "default",
 ]);

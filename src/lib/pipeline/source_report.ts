@@ -1,3 +1,5 @@
+import { mapWithConcurrency } from "./concurrency";
+import { publicHttpUrl } from "../safe-fetch";
 import type { RssItem } from "./rss";
 
 // 소스 하나의 수집 결과. 실패와 "새 글 없음"을 구분해 서버 로그에만 남긴다.
@@ -17,6 +19,7 @@ export interface SourceProblem {
 export interface SourceReport {
   readonly items: RssItem[];
   readonly partCount: number;
+  readonly successfulChannels?: readonly { channelId: string; count: number; latest: string | null }[];
   readonly problems: readonly SourceProblem[];
 }
 
@@ -30,15 +33,18 @@ export interface SourcePart {
 /** 여러 피드로 이뤄진 소스를 모은다. 일부가 실패해도 나머지는 쓰고, 전부 실패하면 던진다. */
 export async function collectParts(
   parts: readonly SourcePart[],
-  options: { gapMs?: number } = {}
+  options: { gapMs?: number; concurrency?: number } = {}
 ): Promise<SourceReport> {
+  const collect = async (part: SourcePart) => part.collect();
   const results: PromiseSettledResult<RssItem[]>[] = [];
-  if (options.gapMs === undefined) {
-    results.push(...(await Promise.allSettled(parts.map((part) => part.collect()))));
+  if (options.gapMs === undefined && options.concurrency !== undefined) {
+    results.push(...(await mapWithConcurrency(parts, options.concurrency, collect)));
+  } else if (options.gapMs === undefined) {
+    results.push(...(await Promise.allSettled(parts.map(collect))));
   } else {
     for (const [index, part] of parts.entries()) {
       if (index > 0) await new Promise((resolve) => setTimeout(resolve, options.gapMs));
-      results.push(...(await Promise.allSettled([part.collect()])));
+      results.push(...(await Promise.allSettled([collect(part)])));
     }
   }
 
@@ -59,14 +65,38 @@ export async function collectParts(
 }
 
 export function describeError(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 160);
+  return (error instanceof Error ? error.message : String(error))
+    .replace(/https?:\/\/[^\s]+/gi, "[url]")
+    .replace(/\b(Bearer\s+|(?:token|api[_-]?key|secret|password)\s*[:=]\s*)\S+/gi, "$1[redacted]")
+    .replace(/\s+/g, " ").slice(0, 160);
 }
 
 export function formatProblems(problems: readonly SourceProblem[]): string {
   return problems.map(({ part, reason }) => `${part}: ${reason}`).join("; ");
 }
 
-export function statusOf(report: SourceReport): SourceStatus {
+/** 모든 수집기에서 순위와 마지막 발행 시각을 계산하기 전에 같은 기준을 쓴다. */
+export function validateCollectedItems(report: SourceReport, now = new Date()): SourceReport {
+  const items = report.items.filter((item) => {
+    if (!item || typeof item.title !== "string" || !item.title.trim() ||
+        !(item.publishedAt instanceof Date) || !(item.publishedAt <= now)) return false;
+    try {
+      publicHttpUrl(item.link);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  const skipped = report.items.length - items.length;
+  if (!skipped) return report;
+  if (!items.length) throw new Error("no valid articles in source response");
+  return {
+    ...report, items,
+    problems: [...report.problems, { part: "articles", reason: `${skipped} invalid or future items` }],
+  };
+}
+
+export function statusOf(report: SourceReport): "ok" | "empty" | "partial" {
   if (report.problems.length > 0) return "partial";
   return report.items.length > 0 ? "ok" : "empty";
 }

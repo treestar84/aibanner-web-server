@@ -55,3 +55,52 @@ test("승인받은 키가 없으면 Reddit에 요청하지 않는다", async () 
     if (saved.secret !== undefined) process.env.REDDIT_CLIENT_SECRET = saved.secret;
   }
 });
+
+test("동기 예외도 해당 피드만 실패하고 URL·인증값은 진단에서 제외한다", async () => {
+  const throws = { name: "feed", collect: () => { throw new Error("HTTP 401 https://example.org?token=mytoken Bearer mysecret api_key=hidden"); } };
+  for (const options of [{}, { gapMs: 0 }]) {
+    const report = await collectParts([throws, ok("working", "item")], options);
+    assert.equal(report.items.length, 1);
+    assert.equal(statusOf(report), "partial");
+    assert.match(report.problems[0].reason, /HTTP 401/);
+    assert.doesNotMatch(report.problems[0].reason, /mytoken|mysecret|hidden/);
+  }
+});
+
+test("수집기 종류와 관계없이 날짜·제목·주소가 유효한 항목만 순위와 체크포인트에 반영한다", async () => {
+  const { validateCollectedItems } = await import("./source_report");
+  const now = new Date("2026-12-27T01:00:00Z");
+  const valid = { ...item("https://example.com/news"), publishedAt: now };
+  const invalid = [
+    { ...valid, publishedAt: new Date(NaN) },
+    { ...valid, publishedAt: new Date(now.getTime() + 1) },
+    { ...valid, title: " " }, { ...valid, link: "file:///image" },
+  ];
+  const report = { items: invalid, partCount: 1, problems: [] };
+  assert.throws(() => validateCollectedItems(report, now), /no valid articles/);
+  const partial = validateCollectedItems({ ...report, items: [valid, ...invalid] }, now);
+  assert.deepEqual(partial.items, [valid]);
+  assert.equal(statusOf(partial), "partial");
+  assert.equal(canAdvanceWindow(partial), false);
+  assert.equal(statusOf(validateCollectedItems({ ...report, items: [] })), "empty");
+});
+
+test("피드의 동시 요청을 제한해도 순서·부분 실패·중복 제거를 유지한다", async () => {
+  let active = 0;
+  let peak = 0;
+  const parts = Array.from({ length: 7 }, (_, index) => ({
+    name: String(index),
+    collect: async () => {
+      peak = Math.max(++active, peak);
+      await new Promise((resolve) => setTimeout(resolve, index === 0 ? 20 : 1));
+      active--;
+      if (index === 2) throw new Error("timeout");
+      return [item(String(index)), { ...item("shared"), title: String(index) }];
+    },
+  }));
+  const result = await collectParts(parts, { concurrency: 3 });
+  assert.equal(peak, 3);
+  assert.deepEqual(result.items.map((row) => row.title), ["0", "0", "1", "3", "4", "5", "6"]);
+  assert.deepEqual(result.problems, [{ part: "2", reason: "timeout" }]);
+  await assert.rejects(collectParts(parts, { concurrency: 0 }), /positive concurrency/);
+});

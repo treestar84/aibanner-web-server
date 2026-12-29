@@ -3,7 +3,7 @@ import test from "node:test";
 
 import type { NormalizedKeyword } from "@/lib/pipeline/keywords";
 import type { RssItem } from "@/lib/pipeline/rss";
-import { buildEventContext, toOriginSources } from "@/lib/pipeline/event_context";
+import { buildEventContext, publishedOriginArticles, toOriginSources } from "@/lib/pipeline/event_context";
 
 function buildKeyword(matchedItems: number[]): NormalizedKeyword {
   return {
@@ -61,6 +61,20 @@ test("buildEventContext caps at 5 articles", () => {
   const context = buildEventContext(keyword, items);
 
   assert.equal(context.articles.length, 5);
+});
+
+test("요약은 저장한 원본 기사만 사용하며 분류 한도로 빠진 본문을 다시 넣지 않는다", () => {
+  const context = buildEventContext(buildKeyword([0, 1, 2]), [
+    buildItem({ title: "제외", link: "https://a.com/1" }),
+    buildItem({ title: "포함", link: "https://a.com/2" }),
+    buildItem({ title: "검색 결과", link: "https://a.com/3" }),
+  ]);
+  assert.deepEqual(publishedOriginArticles(context, [
+    { url: "https://a.com/2", provider: "origin" },
+    { url: "https://a.com/3", provider: "tavily" },
+    { url: "https://a.com/4", provider: "origin" },
+  ]), [context.articles[1]]);
+  assert.deepEqual(publishedOriginArticles(context, []), []);
 });
 
 test("buildEventContext dedupes by URL", () => {

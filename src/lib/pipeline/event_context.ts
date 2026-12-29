@@ -98,3 +98,12 @@ export function toOriginSources(context: EventContext): TavilySource[] {
     };
   });
 }
+
+/** 분류별 한도로 제외한 기사는 요약이나 본문 수집의 근거로도 사용하지 않는다. */
+export function publishedOriginArticles(
+  context: EventContext,
+  sources: readonly Pick<TavilySource, "url" | "provider">[],
+): EventContextArticle[] {
+  const retained = new Set(sources.filter((s) => s.provider === "origin").map((s) => s.url));
+  return context.articles.filter((article) => retained.has(article.url));
+}

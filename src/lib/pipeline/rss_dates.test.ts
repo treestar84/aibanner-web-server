@@ -66,3 +66,51 @@ test("AI타임스 timestamps do not shift between UTC and Seoul hosts", () => {
   });
   assert.deepEqual(values, ["2026-10-25T08:37:08.000Z", "2026-10-25T08:37:08.000Z"]);
 });
+
+test("미래·없는 날짜와 제목 또는 공개 주소가 없는 글을 제외하고 명시한 영구 링크만 살린다", async () => {
+  const { parseRssFeed } = await import("./rss");
+  const config = RSS_FEEDS.find((f) => f.title === "TLDR AI")!;
+  const item = (link: string, date = "2026-12-26T10:00:00Z", title = "기사") =>
+    `<item><title>${title}</title>${link}<pubDate>${date}</pubDate></item>`;
+  const xml = '<rss version="2.0"><channel><title>Feed</title>' + [
+    item('<guid isPermaLink="true">https://example.org/origin</guid>'),
+    item('<guid isPermaLink="false">https://example.org/id</guid>'),
+    item('<guid isPermaLink="true">http://127.0.0.1/not-public</guid>'),
+    item('<link>https://example.org/first</link><guid isPermaLink="true">https://example.org/id</guid>'),
+    item('<link>https://example.org/future</link>', "2026-12-26T11:00:01Z"),
+    item('<link>https://example.org/invalid</link>', "2026-02-30T10:00:00Z"),
+    item('<link>https://example.org/empty</link>', undefined, " "),
+    item('<link>javascript:bad</link>'),
+    item('<link>https://example.org/missing</link>', ""),
+  ].join("") + "</channel></rss>";
+  const parsed = await parseRssFeed(xml, config, new Date("2026-12-26T11:00:00Z"));
+  assert.deepEqual(parsed.items.map((i) => i.link), ["https://example.org/origin", "https://example.org/first"]);
+  assert.equal(parsed.totalItems, 9);
+  assert.equal(parsed.permalinkItems, 1);
+  assert.equal(parsed.futureItems, 1);
+  assert.equal(parsed.invalidDateItems, 1);
+  assert.equal(parsed.missingDateItems, 1);
+  assert.equal(parsed.invalidContentItems, 4);
+});
+
+test("RSS 점검과 수집은 같은 크기 제한과 연결 초기화 재시도를 사용한다", async () => {
+  const { downloadRssFeed } = await import("./rss");
+  for (const code of ["ECONNRESET", "UND_ERR_SOCKET", "ENOTFOUND", "HTTP 403"]) {
+    let calls = 0;
+    const download = downloadRssFeed("https://example.org/feed", 8000, async (url, options) => {
+      calls++;
+      assert.ok(options);
+      assert.equal(options.maxBytes, 5 * 1024 * 1024);
+      assert.ok(options.timeoutMs! <= 8000);
+      if (calls === 1) throw new Error("fetch failed", { cause: { code } });
+      return { url, bytes: Buffer.from("ok"), contentType: "text/xml" };
+    });
+    if (code === "ECONNRESET" || code === "UND_ERR_SOCKET") {
+      assert.equal((await download).retried, true);
+      assert.equal(calls, 2);
+    } else {
+      await assert.rejects(download, /fetch failed/);
+      assert.equal(calls, 1);
+    }
+  }
+});
