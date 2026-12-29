@@ -6,7 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "test": "node --import tsx scripts/run-tests.mjs && node --import tsx --test scripts/source-health.test.ts",
+    "test": "node --no-wasm-code-gc --import tsx scripts/run-tests.mjs && node --import tsx --test scripts/source-health.test.ts",
     "lint": "eslint src scripts next.config.ts",
     "health:sources": "tsx scripts/source-health.ts",
     "db:migrate": "npx tsx scripts/db/migrate.ts",

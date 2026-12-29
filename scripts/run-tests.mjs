@@ -1,3 +1,8 @@
+// npm test starts this short-lived process with --no-wasm-code-gc because
+// repeated PGlite teardown can abort Node 24 inside UnregisterWasmAllocation.
+// Keep this flag out of production. Revisit after the V8 fix ships in our
+// supported runtime: https://github.com/nodejs/node/issues/66366
+//
 // Discovers and runs every *.test.ts file under src/, then relies on
 // node:test's built-in reporter (registered as a side effect of importing
 // node:test below) to print TAP output and set process.exitCode on failure.
