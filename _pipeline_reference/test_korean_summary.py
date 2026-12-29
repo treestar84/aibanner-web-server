@@ -34,7 +34,7 @@ def test_korean_summary():
     print(f"  AI Provider: {ai_provider}")
     print(f"  Model: {model}")
     print(f"  Summary Language: {lang}")
-    print(f"  API Key: {'Set (' + api_key[:10] + '...)' if api_key else 'NOT SET'}")
+    print(f"  API Key: {'Set' if api_key else 'NOT SET'}")
 
     if not api_key:
         print("\nERROR: GPT_API_KEY is not set in .env file")
