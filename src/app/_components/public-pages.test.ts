@@ -35,13 +35,13 @@ const pick = {
 
 type RouteProps = {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ from?: string | string[]; snapshotId?: string | string[] }>;
+  searchParams: Promise<{ lang?: string; from?: string | string[]; snapshotId?: string | string[] }>;
 };
 type PageModule = {
   default: (props?: RouteProps) => Promise<ReactElement>;
   revalidate: number;
   generateMetadata: (props: Pick<RouteProps, "params"> & Partial<Pick<RouteProps, "searchParams">>) =>
-    Promise<{ title: string; description?: string }>;
+    Promise<{ title: string; description?: string; openGraph?: { description?: string } }>;
 };
 
 function pageHarness(overrides: Record<string, unknown> = {}) {
@@ -85,9 +85,9 @@ function pageHarness(overrides: Record<string, unknown> = {}) {
   return {
     calls,
     page: (route: string) => load(resolve(appRoot, route, "page.tsx")) as PageModule,
-    async html(route: string, id = "keyword-1", from?: string | string[], snapshotId?: string | string[]) {
+    async html(route: string, id = "keyword-1", from?: string | string[], snapshotId?: string | string[], lang?: string) {
       const page = this.page(route);
-      return renderToStaticMarkup(await page.default({ params: Promise.resolve({ id }), searchParams: Promise.resolve({ from, snapshotId }) }));
+      return renderToStaticMarkup(await page.default({ params: Promise.resolve({ id }), searchParams: Promise.resolve({ from, snapshotId, lang }) }));
     },
   };
 }
@@ -284,4 +284,26 @@ test("expert article preserves exact body whitespace and original link", async (
   const invalid = pageHarness();
   await assert.rejects(invalid.html("expert-picks/[id]", "invalid"), (error) => error === notFoundError);
   assert.equal(invalid.calls.length, 0);
+});
+
+test("English shared previews and article text use the same localized edition", async () => {
+  const row = {
+    ...keywords[0], snapshot_id: "earlier", keyword_en: "English edition",
+    summary_short_en: "Previously published summary",
+  };
+  const h = pageHarness({ getPublicKeywordForPage: row });
+  const html = await h.html("k/[id]", row.keyword_id, "burning", row.snapshot_id, "en");
+  const meta = await h.page("k/[id]").generateMetadata({
+    params: Promise.resolve({ id: row.keyword_id }),
+    searchParams: Promise.resolve({ snapshotId: row.snapshot_id, lang: "en" }),
+  });
+  assert.match(html, /lang="en"/);
+  assert.ok(html.includes(row.keyword_en) && html.includes(row.summary_short_en));
+  assert.ok(!html.includes(row.summary_short));
+  assert.ok(meta.title.includes(row.keyword_en));
+  assert.equal(meta.description, row.summary_short_en);
+  assert.equal(meta.openGraph?.description, row.summary_short_en);
+  assert.deepEqual(h.calls.filter(c => c.name === "getPublicKeywordForPage").map(c => c.args), [
+    [row.keyword_id, row.snapshot_id], [row.keyword_id, row.snapshot_id],
+  ]);
 });

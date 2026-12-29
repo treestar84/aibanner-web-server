@@ -248,8 +248,14 @@ export async function getActiveManualKeywords(
 export async function getActiveManualKeywordIds(
   mode: PipelineMode,
 ): Promise<Set<string>> {
+  return (await getActiveManualKeywordVisibility(mode)).ids;
+}
+
+export async function getActiveManualKeywordVisibility(mode: PipelineMode) {
   const items = await getActiveManualKeywords(mode);
-  return new Set(items.map((item) => buildManualKeywordId(mode, item.keyword)));
+  const expiries = new Map(items.map((item) =>
+    [buildManualKeywordId(mode, item.keyword), item.expires_at] as const));
+  return { ids: new Set(expiries.keys()), expiries };
 }
 
 export async function getManualKeywordById(
@@ -835,11 +841,12 @@ export async function getLatestSnapshot(
 
 export async function getLatestSnapshotWithKeywords(
   mode?: PipelineMode,
+  completedOnly = snapshotPublicationReadsEnabled(),
 ): Promise<Snapshot | null> {
   const rows = mode
     ? ((await sql`
       SELECT s.* FROM snapshots s
-      WHERE (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND s.pipeline_mode = ${mode}
+      WHERE (${!completedOnly}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND s.pipeline_mode = ${mode}
         AND EXISTS (
           SELECT 1 FROM keywords k
           WHERE k.snapshot_id = s.snapshot_id
@@ -849,7 +856,7 @@ export async function getLatestSnapshotWithKeywords(
     `) as Snapshot[])
     : ((await sql`
       SELECT s.* FROM snapshots s
-      WHERE (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND EXISTS (
+      WHERE (${!completedOnly}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND EXISTS (
         SELECT 1 FROM keywords k
         WHERE k.snapshot_id = s.snapshot_id
       )
@@ -1086,7 +1093,7 @@ export async function getHotKeywords(
         FROM keywords k
         JOIN snapshots s ON s.snapshot_id = k.snapshot_id
         WHERE k.rank <= ${topRankLimit}
-          AND (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND s.pipeline_mode = ${mode}
+          AND COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed' AND s.pipeline_mode = ${mode}
           AND s.created_at > NOW() - (${lifecycleDays} * INTERVAL '1 day')
         GROUP BY k.keyword_id
       ),
@@ -1097,7 +1104,7 @@ export async function getHotKeywords(
         FROM keywords k
         JOIN snapshots s ON s.snapshot_id = k.snapshot_id
         JOIN active_keyword_ids a ON a.keyword_id = k.keyword_id
-        WHERE (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND s.pipeline_mode = ${mode}
+        WHERE COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed' AND s.pipeline_mode = ${mode}
         ORDER BY k.keyword_id,
           (CASE WHEN k.summary_short IS NOT NULL AND k.summary_short != '' THEN 0 ELSE 1 END),
           s.created_at DESC, k.snapshot_id DESC
@@ -1122,7 +1129,7 @@ export async function getHotKeywords(
       FROM keywords k
       JOIN snapshots s ON s.snapshot_id = k.snapshot_id
       WHERE k.rank <= ${topRankLimit}
-        AND (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND s.created_at > NOW() - (${lifecycleDays} * INTERVAL '1 day')
+        AND COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed' AND s.created_at > NOW() - (${lifecycleDays} * INTERVAL '1 day')
       GROUP BY k.keyword_id
     ),
     latest_keywords AS (
@@ -1132,7 +1139,7 @@ export async function getHotKeywords(
       FROM keywords k
       JOIN snapshots s ON s.snapshot_id = k.snapshot_id
       JOIN active_keyword_ids a ON a.keyword_id = k.keyword_id
-      WHERE (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed')
+      WHERE COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed'
       ORDER BY k.keyword_id,
         (CASE WHEN k.summary_short IS NOT NULL AND k.summary_short != '' THEN 0 ELSE 1 END),
         s.created_at DESC, k.snapshot_id DESC
@@ -1149,6 +1156,27 @@ export async function getHotKeywords(
       lk.rank ASC, lk.snapshot_updated_at_utc DESC, lk.keyword_id ASC
     LIMIT ${limit}
   `) as HotKeyword[];
+}
+
+/** 회차를 보내지 않는 구버전용. 최신 회차에 ID가 없을 때만 호출한다.
+ * 공개 기간 안에 상위 10위로 요약이 발행된 해당 ID 한 건으로 제한한다. */
+export async function getRecentHotKeyword(
+  keywordId: string,
+  lifecycleDays: number,
+): Promise<Keyword | null> {
+  const rows = (await sql`
+    SELECT k.* FROM snapshots s
+    JOIN keywords k ON k.snapshot_id = s.snapshot_id
+    WHERE k.keyword_id = ${keywordId}
+      AND s.pipeline_mode = 'realtime'
+      AND COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed'
+      AND s.created_at > NOW() - (${lifecycleDays} * INTERVAL '1 day')
+      AND s.created_at <= NOW()
+      AND k.rank BETWEEN 1 AND 10
+      AND BTRIM(k.summary_short) <> ''
+    ORDER BY s.created_at DESC, k.snapshot_id DESC LIMIT 1
+  `) as Keyword[];
+  return rows[0] ?? null;
 }
 
 export async function getKeywordById(

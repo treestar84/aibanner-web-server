@@ -21,9 +21,14 @@ export function buildFreshness(updatedAtUtc: string, nextUpdateAtUtc: string | u
 }
 
 /** 타는중 항목의 노출 자격은 마지막으로 상위권에 든 시점부터 계산한다. */
-export function nextHotExpiry(rows: readonly { hot_expires_at_utc: string }[]): string | null {
-  const earliest = Math.min(...rows.map((row) => new Date(row.hot_expires_at_utc).getTime())
-    .filter(Number.isFinite));
+export function nextHotExpiry(
+  rows: readonly { keyword_id?: string; hot_expires_at_utc: string }[],
+  manualExpiries?: ReadonlyMap<string, string>,
+): string | null {
+  const earliest = Math.min(...rows.flatMap((row) => [
+    new Date(row.hot_expires_at_utc).getTime(),
+    new Date(manualExpiries?.get(row.keyword_id ?? "") ?? "").getTime(),
+  ]).filter(Number.isFinite));
   return Number.isFinite(earliest) ? new Date(earliest).toISOString() : null;
 }
 

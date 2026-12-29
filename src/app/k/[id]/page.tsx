@@ -18,8 +18,15 @@ export const revalidate = 900; // ISR: 15분
 
 // ─── Metadata ─────────────────────────────────────────────────────────────────
 
-type DetailQuery = { from?: string | string[]; snapshotId?: string | string[] };
+type DetailQuery = { lang?: string | string[]; from?: string | string[]; snapshotId?: string | string[] };
 const first = (value?: string | string[]) => Array.isArray(value) ? value[0] : value;
+
+function localized(keyword: NonNullable<Awaited<ReturnType<typeof getPublicKeywordForPage>>>, english: boolean) {
+  return {
+    displayKeyword: (english ? keyword.keyword_en : keyword.keyword_ko) || keyword.keyword,
+    summary: (english && keyword.summary_short_en) || keyword.summary_short,
+  };
+}
 
 // 제목·공유 미리보기와 본문이 같은 회차와 공개 상태를 보도록 한다.
 const getVisibleKeyword = cache(async (id: string, snapshotId?: string) => {
@@ -39,14 +46,16 @@ export async function generateMetadata({
 }): Promise<Metadata> {
   const [{ id }, query] = await Promise.all([params, searchParams]);
   const keyword = await getVisibleKeyword(id, first(query?.snapshotId));
-  if (!keyword) return { title: "AI 트렌드 위젯" };
-  const displayKeyword = keyword.keyword_ko || keyword.keyword;
+  const english = first(query?.lang) === "en";
+  if (!keyword) return { title: english ? "AI Trends" : "AI 트렌드 위젯" };
+  const title = english ? "AI Trends" : "AI 트렌드";
+  const { displayKeyword, summary } = localized(keyword, english);
   return {
-    title: `${displayKeyword} — AI 트렌드`,
-    description: keyword.summary_short,
+    title: `${displayKeyword} — ${title}`,
+    description: summary,
     openGraph: {
-      title: `${displayKeyword} — Vibenow AI 트렌드`,
-      description: keyword.summary_short,
+      title: `${displayKeyword} — Vibenow ${title}`,
+      description: summary,
       type: "article",
       siteName: "Vibenow",
     },
@@ -61,8 +70,14 @@ const TYPE_LABELS: Record<string, string> = {
   data: "데이터",
 };
 
-function SourceCard({ source }: { source: Source }) {
-  const displayTitle = source.title_ko || source.title;
+const TYPE_LABELS_EN: Record<string, string> = {
+  news: "News",
+  social: "Social",
+  data: "Data",
+};
+
+function SourceCard({ source, english }: { source: Source; english: boolean }) {
+  const displayTitle = (english ? source.title_en : source.title_ko) || source.title;
   return (
     <a
       href={source.url}
@@ -89,7 +104,7 @@ function SourceCard({ source }: { source: Source }) {
             <>
               <span>·</span>
               <span>
-                {new Date(source.published_at_utc).toLocaleDateString("ko-KR", { timeZone: "Asia/Seoul" })}
+                {new Date(source.published_at_utc).toLocaleDateString(english ? "en-US" : "ko-KR", { timeZone: "Asia/Seoul" })}
               </span>
             </>
           )}
@@ -117,10 +132,13 @@ export default async function KeywordDetailPage({
   const from = first(query.from)?.toLowerCase();
   const isBurningTheme = from === "burning";
   const backHref = isBurningTheme ? "/burning" : "/app";
-  const backLabel = isBurningTheme ? "타는중 목록" : "트렌드 목록";
+  const english = first(query.lang) === "en";
+  const backLabel = english
+    ? (isBurningTheme ? "Popular" : "Trends")
+    : (isBurningTheme ? "타는중 목록" : "트렌드 목록");
   const keyword = await getVisibleKeyword(id, first(query.snapshotId));
   if (!keyword) notFound();
-  const displayKeyword = keyword.keyword_ko || keyword.keyword;
+  const { displayKeyword, summary } = localized(keyword, english);
 
   const sources = await getSourcesByKeyword(keyword.snapshot_id, id);
   const categorized: Record<"news" | "social" | "data", Source[]> = {
@@ -136,20 +154,20 @@ export default async function KeywordDetailPage({
   const grouped = (["news", "social", "data"] as const)
     .map((type) => ({
       type,
-      label: TYPE_LABELS[type],
+      label: (english ? TYPE_LABELS_EN : TYPE_LABELS)[type],
       items: categorized[type],
     }))
     .filter((g) => g.items.length > 0);
 
   return (
     <EditorialShell active={isBurningTheme ? "burning" : "trends"}>
-      <article className={styles.readingWidth}>
+      <article lang={english ? "en" : "ko"} className={styles.readingWidth}>
         {/* Back nav */}
         <Link href={backHref} className={styles.back}>
           ← {backLabel}
         </Link>
 
-        <AppCallout>Vibenow 앱에서 실시간 AI 트렌드 보기</AppCallout>
+        <AppCallout>{english ? "See live AI trends in the Vibenow app" : "Vibenow 앱에서 실시간 AI 트렌드 보기"}</AppCallout>
 
         {/* Header */}
         <header className={styles.articleHeader}>
@@ -165,13 +183,13 @@ export default async function KeywordDetailPage({
             )}
           </div>
           <p className={styles.articleSummary}>
-            {keyword.summary_short}
+            {summary}
           </p>
           <p className={styles.snapshot}>
-            {new Date(keyword.snapshot_updated_at_utc).toLocaleString("ko-KR", {
+            {new Date(keyword.snapshot_updated_at_utc).toLocaleString(english ? "en-US" : "ko-KR", {
               timeZone: "Asia/Seoul", year: "numeric", month: "long", day: "numeric",
               hour: "numeric", minute: "2-digit",
-            })} 기준
+            })}{english ? " KST" : " 기준"}
           </p>
         </header>
 
@@ -184,7 +202,7 @@ export default async function KeywordDetailPage({
               </h2>
               <div className={styles.sourceList}>
                 {items.map((source) => (
-                  <SourceCard key={source.id} source={source} />
+                  <SourceCard key={source.id} source={source} english={english} />
                 ))}
               </div>
             </section>
@@ -192,7 +210,7 @@ export default async function KeywordDetailPage({
 
           {grouped.length === 0 && (
             <p className={styles.empty}>
-              이 회차에 표시할 출처가 없습니다.
+              {english ? "No sources available for this edition." : "이 회차에 표시할 출처가 없습니다."}
             </p>
           )}
         </div>

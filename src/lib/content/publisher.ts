@@ -5,7 +5,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { get, put } from "@vercel/blob";
 import { sql } from "@/lib/db/client";
 import {
-  getActiveManualKeywordIds,
+  getActiveManualKeywordVisibility,
   getHotKeywords,
   getLatestSnapshotWithKeywords,
   getTopKeywords,
@@ -30,7 +30,8 @@ import {
   selectTopTrendDisplayKeywords,
   isTop20LightweightGuardEnabled,
 } from "@/lib/api/top_trends_display_quality";
-import { buildFreshness } from "@/lib/api/freshness";
+import { buildFreshness, nextHotExpiry } from "@/lib/api/freshness";
+import { keywordViewLifecycleDays } from "@/lib/api/bounded_integer";
 import {
   hashBytes,
   stableJson,
@@ -186,12 +187,13 @@ export async function publishContentBundles() {
     ON CONFLICT(name) DO UPDATE SET owner=EXCLUDED.owner,expires_at=EXCLUDED.expires_at WHERE content_publish_leases.expires_at<NOW() RETURNING name`;
   if (!acquired.length) return { enabled: true, skipped: "lease" };
   try {
-    const snapshot = await getLatestSnapshotWithKeywords("realtime");
+    const snapshot = await getLatestSnapshotWithKeywords("realtime", true);
     if (!snapshot) throw new Error("No completed snapshot");
+    const lifecycleDays = keywordViewLifecycleDays();
     const [
       topRows,
       hotRows,
-      manualIds,
+      { ids: manualIds, expiries },
       community,
       videos,
       longVideos,
@@ -201,8 +203,8 @@ export async function publishContentBundles() {
       promoUpdated,
     ] = await Promise.all([
       getTopKeywords(snapshot.snapshot_id, 100),
-      getHotKeywords(3, 200, 10, "realtime"),
-      getActiveManualKeywordIds("realtime"),
+      getHotKeywords(lifecycleDays, 200, 10, "realtime"),
+      getActiveManualKeywordVisibility("realtime"),
       readCommunitySection(),
       getRecentYoutubeVideos(50, "all"),
       getRecentYoutubeVideos(20, "longform"),
@@ -320,10 +322,12 @@ export async function publishContentBundles() {
         burning: makeSection(
           {
             ...base,
-            lifecycleDays: 3,
+            lifecycleDays,
+            nextExpiryAt: nextHotExpiry(burning, expiries),
             topRankLimit: 10,
             items: burning.map((k) => ({
               ...trendItem(k, lang),
+              snapshotId: k.snapshot_id,
               viewCount: k.view_count,
               lastViewedAt: k.last_viewed_at,
             })),

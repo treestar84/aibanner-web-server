@@ -1,7 +1,7 @@
 import { boundedInteger, keywordViewLifecycleDays } from "@/lib/api/bounded_integer";
 import { NextRequest, NextResponse } from "next/server";
 import {
-  getActiveManualKeywordIds,
+  getActiveManualKeywordVisibility,
   getHotKeywords,
   getLatestSnapshotWithKeywords,
 } from "@/lib/db/queries";
@@ -23,8 +23,7 @@ export async function GET(req: NextRequest) {
     const requestedMode = parsePipelineMode(url.searchParams.get("mode"), "realtime");
 
     const snapshot =
-      (await getLatestSnapshotWithKeywords(requestedMode)) ??
-      (await getLatestSnapshotWithKeywords());
+      await getLatestSnapshotWithKeywords(requestedMode, true);
     if (!snapshot) {
       return NextResponse.json(
         { error: "No snapshot available yet" },
@@ -38,14 +37,14 @@ export async function GET(req: NextRequest) {
       10,
       snapshot.pipeline_mode
     );
-    const activeManualKeywordIds = await getActiveManualKeywordIds(snapshot.pipeline_mode);
+    const { ids: activeManualKeywordIds, expiries } = await getActiveManualKeywordVisibility(snapshot.pipeline_mode);
     const visibleKeywords = filterActiveSnapshotKeywords(
       keywords,
       activeManualKeywordIds
     ).slice(0, limit);
 
     const now = new Date();
-    const nextExpiryAt = nextHotExpiry(visibleKeywords);
+    const nextExpiryAt = nextHotExpiry(visibleKeywords, expiries);
     return NextResponse.json(
       {
         mode: snapshot.pipeline_mode,

@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   getActiveManualKeywordIds,
   getLatestSnapshotWithKeywords,
-  getSnapshotById,
+  getPublicKeywordForPage,
+  getRecentHotKeyword,
   getKeywordById,
   getSourcesByKeyword,
   getKeywordSparkline,
@@ -11,7 +12,7 @@ import { isManualKeywordId } from "@/lib/manual-keywords";
 import { isOfficialSource } from "@/lib/pipeline/official_sites";
 import { classifySourceCategory } from "@/lib/pipeline/source_category";
 import { buildSnsDeeplinks } from "@/lib/pipeline/sns_deeplinks";
-import type { PipelineMode } from "@/lib/pipeline/mode";
+import { keywordViewLifecycleDays } from "@/lib/api/bounded_integer";
 
 export const runtime = "nodejs";
 export const revalidate = 0;
@@ -29,31 +30,23 @@ export async function GET(
     const snapshotIdParam = url.searchParams.get("snapshotId");
     const lang = url.searchParams.get("lang") === "en" ? "en" : "ko";
 
-    let snapshotId: string;
-    let snapshotMode: PipelineMode;
-    if (snapshotIdParam) {
-      const snap = await getSnapshotById(snapshotIdParam);
-      if (!snap) {
-        return NextResponse.json(
-          { error: "Snapshot not found" },
-          { status: 404 },
-        );
-      }
-      snapshotId = snap.snapshot_id;
-      snapshotMode = snap.pipeline_mode;
-    } else {
-      const latest = await getLatestSnapshotWithKeywords();
-      if (!latest) {
-        return NextResponse.json(
-          { error: "No snapshot available yet" },
-          { status: 404 },
-        );
-      }
-      snapshotId = latest.snapshot_id;
-      snapshotMode = latest.pipeline_mode;
+    if (snapshotIdParam !== null &&
+        (!snapshotIdParam.trim() || snapshotIdParam.length > 100)) {
+      return NextResponse.json({ error: "Snapshot not found" }, { status: 404 });
     }
 
-    const keyword = await getKeywordById(id, snapshotId);
+    // 명시된 회차는 웹 미리보기와 동일한 공개 행만 읽는다. 구버전도
+    // 최신 행이 존재하면 낮은 순위나 짧은 요약을 이유로 바꾸지 않는다.
+    const latest = snapshotIdParam === null
+      ? await getLatestSnapshotWithKeywords("realtime", true)
+      : null;
+    const exact = snapshotIdParam !== null
+      ? await getPublicKeywordForPage(id, snapshotIdParam)
+      : latest && await getKeywordById(id, latest.snapshot_id);
+    const recovered = !exact && latest
+      ? await getRecentHotKeyword(id, keywordViewLifecycleDays())
+      : null;
+    const keyword = exact ?? recovered;
 
     if (!keyword) {
       return NextResponse.json({ error: "Keyword not found" }, { status: 404 });
@@ -61,7 +54,7 @@ export async function GET(
 
     if (isManualKeywordId(keyword.keyword_id)) {
       const activeManualKeywordIds =
-        await getActiveManualKeywordIds(snapshotMode);
+        await getActiveManualKeywordIds("realtime");
       if (!activeManualKeywordIds.has(keyword.keyword_id)) {
         return NextResponse.json(
           { error: "Keyword not found" },
@@ -152,7 +145,9 @@ export async function GET(
       },
       {
         headers: {
-          "Cache-Control": "public, s-maxage=900, stale-while-revalidate=300",
+          "Cache-Control": recovered || isManualKeywordId(keyword.keyword_id)
+            ? "private, no-store"
+            : "public, s-maxage=900, stale-while-revalidate=300",
         },
       },
     );

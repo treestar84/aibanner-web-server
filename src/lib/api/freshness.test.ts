@@ -58,3 +58,12 @@ test("타는중은 다음 예약 전에도 목록에서 가장 먼저 빠지는 
   assert.equal(cacheControlByMode("realtime", "hot", scheduled, now, null),
     "public, s-maxage=300, stale-while-revalidate=60");
 });
+
+test("수동 노출 종료는 보이는 항목에만 적용하고 목록 유효 기간을 넘지 않는다", () => {
+  const first = "2026-12-29T01:00:00.000Z";
+  const later = "2026-12-29T03:00:00.000Z";
+  const expiries = new Map([["visible", first], ["invisible", "2026-12-29T00:00:00Z"]]);
+  assert.equal(nextHotExpiry([{ keyword_id: "visible", hot_expires_at_utc: later }], expiries), first);
+  assert.equal(nextHotExpiry([{ keyword_id: "other", hot_expires_at_utc: later }], expiries), later);
+  assert.equal(nextHotExpiry([], expiries), null);
+});
