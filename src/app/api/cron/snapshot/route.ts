@@ -1,4 +1,5 @@
 import { snapshotPublicationEnabled } from "@/lib/deferred-rollout";
+import { linkExisting, recordTrigger, triggerStatus } from "@/lib/db/snapshot-triggers";
 import { claimRun, finishRun, type RunSlot } from "@/lib/db/pipeline-guards";
 import { assertSnapshotPublicationSchema, getLatestSnapshotWithKeywords } from "@/lib/db/queries";
 import { acquireLease, pruneResourceGuards, releaseLease } from "@/lib/db/resource-guards";
@@ -52,6 +53,12 @@ export async function GET(req: NextRequest) {
   const leaseKey = `snapshot:${mode}`;
   let lease: string | null;
   try {
+    if (triggerId && !await recordTrigger(run, now)) {
+      const observed = await triggerStatus(triggerId);
+      return observed?.ok
+        ? NextResponse.json({ ...observed, skipped: "already_published" })
+        : NextResponse.json({ error: "Trigger already received", state: observed?.state }, { status: 409 });
+    }
     lease = await acquireLease(leaseKey, 360);
   } catch {
     return NextResponse.json({ error: "Pipeline guard unavailable" }, { status: 503 });
@@ -66,7 +73,11 @@ export async function GET(req: NextRequest) {
     if (publish) await assertSnapshotPublicationSchema();
     const latest = await getLatestSnapshotWithKeywords(mode);
     if (latest && new Date(latest.updated_at_utc) >= run.slot) {
-      return NextResponse.json({ ok: true, skipped: "already_current", snapshotId: latest.snapshot_id });
+      await linkExisting(run, latest.snapshot_id);
+      return NextResponse.json({
+        ok: true, skipped: "already_current", snapshotId: latest.snapshot_id, triggerId,
+        scheduledUtc: run.scheduled, slotUtc: run.slot, arrivedAt: now,
+      });
     }
     const state = await claimRun(run);
     if (state === "published") return NextResponse.json({ ok: true, skipped: "already_published" });
@@ -81,7 +92,7 @@ export async function GET(req: NextRequest) {
       console.warn("[cron/cleanup] state unavailable, deferring maintenance");
     }
     if (runRetention) await pruneResourceGuards().catch(() => console.warn("[cron/guards-prune] failed"));
-    return await runSnapshotCron(run, runRetention, publish);
+    return await runSnapshotCron(run, runRetention, publish, now);
   } catch (error) {
     console.error("[cron/guarded-snapshot]", describeError(error));
     return NextResponse.json({ error: "Pipeline failed" }, { status: 500 });
@@ -100,7 +111,7 @@ async function publishAfterSnapshot(mode: PipelineMode) {
   }
 }
 
-async function runSnapshotCron(run: RunSlot, runRetention: boolean, publish: boolean) {
+async function runSnapshotCron(run: RunSlot, runRetention: boolean, publish: boolean, arrivedAt: Date) {
   const { mode } = run;
   const startedAt = Date.now();
   const triggerLagSec = secondsSinceDueSlot(new Date(startedAt), resolveScheduleUtc(mode));
@@ -138,9 +149,7 @@ async function runSnapshotCron(run: RunSlot, runRetention: boolean, publish: boo
   }
 
   try {
-    const result = await runSnapshotPipeline({ mode });
-
-    await finishRun(run, result.snapshotId).catch(() => console.warn("[cron/snapshot] status storage failed"));
+    const result = await runSnapshotPipeline({ mode, run });
 
     const retention = await runScheduledRetention(runRetention);
     const tier = await runScheduledTierDemotion(runRetention && retention.retentionError === null);
@@ -158,6 +167,8 @@ async function runSnapshotCron(run: RunSlot, runRetention: boolean, publish: boo
       incompleteDetails: result.incompleteDetails,
       missedSlots: result.missedSlots,
       triggerLagSec,
+      triggerId: run.triggerId,
+      arrivedAt,
       slotUtc: run.slot.toISOString(),
       scheduledUtc: run.scheduled?.toISOString() ?? null,
       sourceHealth: result.sourceHealth,

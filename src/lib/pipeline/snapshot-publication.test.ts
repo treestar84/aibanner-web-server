@@ -167,3 +167,35 @@ test("처음부터 Tavily 한도가 없을 때도 Exa를 각 주제에 한 번�
     assert.deepEqual(request.exaPlan, request.plan);
   }
 });
+
+test("발행·후보·실행 완료 기록이 함께 커밋되고 합쳐진 예약도 같은 회차를 가리킨다", async t => {
+  const { db } = await postgresFixture(t);
+  const { claimRun } = await import("../db/pipeline-guards");
+  const { recordTrigger, triggerStatus } = await import("../db/snapshot-triggers");
+  const { run, fixture } = pipelineFixture();
+  fixture.failSummary = false;
+  const slot = new Date("2026-12-29T02:10:00Z");
+  const early = { mode: "realtime" as const, scheduled: new Date("2026-12-29T00:10:00Z"), triggerId: "101", slot };
+  const next = { ...early, scheduled: slot, triggerId: "102" };
+  assert.equal(await recordTrigger(early, slot), true);
+  assert.equal(await recordTrigger(next, slot), true);
+  assert.equal(await recordTrigger({ ...early, slot: new Date(slot.getTime()+7200000) }, new Date()), false);
+  assert.equal(await claimRun(early), "claimed");
+  assert.equal(await claimRun(next), "running");
+  await assert.rejects(run({ run: next }));
+  assert.equal((await db.query("SELECT * FROM snapshots")).rows.length, 0);
+  assert.equal((await db.query("SELECT * FROM keyword_daily_stats")).rows.length, 0);
+  assert.equal((await triggerStatus("101"))?.state, "running");
+  const pub = await run({ run: early });
+  for (const { triggerId, scheduled } of [early, next]) {
+    const result = await triggerStatus(triggerId);
+    assert.ok(result?.ok && result.scheduledUtc);
+    assert.equal(result?.snapshotId, pub.snapshotId);
+    assert.equal(result?.merged, triggerId === "102");
+    assert.equal(new Date(result?.scheduledUtc).toISOString(), scheduled.toISOString());
+    assert.equal(new Date(result?.slotUtc).toISOString(), slot.toISOString());
+    assert.equal(result?.matchedCount, 20);
+  }
+  await db.exec("DELETE FROM snapshot_candidates WHERE keyword_normalized='alpina'");
+  assert.equal((await triggerStatus("102"))?.ok, false);
+});

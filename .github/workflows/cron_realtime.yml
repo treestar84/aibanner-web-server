@@ -16,6 +16,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   run-snapshot:
@@ -24,6 +25,7 @@ jobs:
     steps:
       - name: Trigger snapshot pipeline
         env:
+          GH_TOKEN: ${{ github.token }}
           APP_URL: ${{ secrets.APP_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
           SCHEDULE_EXPR: ${{ github.event.schedule }}
@@ -35,7 +37,7 @@ jobs:
             exit 1
           fi
 
-          # schedule에는 날짜가 없으므로 가장 최근의 같은 UTC 시각을 기준으로 한다.
+          # 시작이 다음 날로 밀려도 GitHub 생성 시각 이전의 원래 예약을 찾는다.
           # 재실행은 원래 시각 대비 지연 통계에서 제외한다.
           headers=(-H "x-github-run-id: $GITHUB_RUN_ID")
           slot_pattern='^([0-5]?[0-9]) ([01]?[0-9]|2[0-3]) [*] [*] [*]$'
@@ -43,8 +45,18 @@ jobs:
             minute=$((10#${BASH_REMATCH[1]}))
             hour=$((10#${BASH_REMATCH[2]}))
             started=$(date -u +%s)
-            runner_lag=$(( (started - hour * 3600 - minute * 60) % 86400 ))
-            headers+=(-H "x-scheduled-at: $((started - runner_lag))")
+            created=$started
+            if [ -n "${GH_TOKEN:-}" ]; then
+              if created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at) &&
+                 origin=$(date -u -d "$created_at" +%s); then
+                created=$origin
+              else
+                echo "::warning::Run metadata unavailable. Estimating the scheduled date from runner time."
+              fi
+            fi
+            due=$((created - (created - hour * 3600 - minute * 60) % 86400))
+            runner_lag=$((started - due))
+            headers+=(-H "x-scheduled-at: $due")
             printf 'slotKst=%02d:%02d runnerLagSec=%d\n' "$(( (hour + 9) % 24 ))" "$minute" "$runner_lag" | tee -a "$GITHUB_STEP_SUMMARY"
             if (( runner_lag >= 900 )); then
               echo "::warning::Scheduled run started 15+ minutes after its own slot"
@@ -55,42 +67,42 @@ jobs:
           endpoint="${APP_URL%/}/api/cron/snapshot?mode=realtime&due=1"
           body_file="$(mktemp)"
           trap 'rm -f "${body_file}"' EXIT
-          success=0
+          # 발행은 한 번만 전송한다. 재실행·유실·경합은 읽기 전용 경로에서 결과만 확인한다.
           status="000"
-
-          for attempt in 1 2 3; do
-            echo "[snapshot] attempt=${attempt}"
-            : > "${body_file}"
-            status="$(curl -sS \
-              -o "${body_file}" \
-              -w "%{http_code}" \
-              -X GET "${endpoint}" \
-              -H "Authorization: Bearer ${CRON_SECRET}" \
-              "${headers[@]}" \
+          if [ "${GITHUB_RUN_ATTEMPT:-1}" = 1 ]; then
+            echo "[snapshot] attempt=1"
+            status="$(curl -sS -o "$body_file" -w "%{http_code}" -X GET "$endpoint" \
+              -H "Authorization: Bearer $CRON_SECRET" "${headers[@]}" \
               --connect-timeout 15 --max-time 315)" || status="000"
-
-            if [ "${status}" -ge 200 ] && [ "${status}" -lt 300 ]; then
-              success=1
-              break
-            fi
-
-            if [ "${status}" -ge 400 ] && [ "${status}" -lt 500 ] && [ "${status}" -ne 429 ]; then
-              break
-            fi
-
-            if [ "${attempt}" -lt 3 ]; then sleep $((attempt * 10)); fi
-          done
-
-          # 2xx 응답의 내용을 검증하되 이미 끝난 유료 수집은 반복하지 않는다.
-          # 실패 본문에는 외부 응답·SQL 등이 들어갈 수 있어 공개 로그로 복사하지 않는다.
-          echo "## Snapshot (HTTP ${status})" >> "${GITHUB_STEP_SUMMARY}"
-          if [ "${success}" -ne 1 ]; then
-            echo "::error::Snapshot request failed (HTTP ${status})"
-            exit 1
           fi
-          if jq -e '.ok == true and (.skipped == "already_current" or .skipped == "already_published")' "$body_file" >/dev/null 2>&1; then
-            echo "Same slot already published, no additional collection." | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
+          echo "## Snapshot (HTTP $status)" >> "$GITHUB_STEP_SUMMARY"
+          case "$status" in
+            400|401|403|404) echo "::error::Snapshot request rejected (HTTP $status)"; exit 1 ;;
+          esac
+          if [[ "$status" != 2* ]] || ! jq -e 'type == "object" and .ok == true and
+              (.skipped == null) and (.snapshotId | type == "string")' "$body_file" >/dev/null 2>&1; then
+            for check in 1 2 3; do
+              if [ "$check" -gt 1 ]; then sleep 15; fi
+              echo "[snapshot] status-check=$check"
+              : > "$body_file"
+              code="$(curl -sS -o "$body_file" -w "%{http_code}" \
+                "${APP_URL%/}/api/cron/snapshot/status" \
+                -H "Authorization: Bearer $CRON_SECRET" "${headers[@]}" \
+                --connect-timeout 5 --max-time 15)" || code="000"
+              if [[ "$code" = 200 ]] && jq -e --arg id "$GITHUB_RUN_ID" '
+                .triggerId == $id and .ok == true and .state == "published" and
+                (.snapshotId | type == "string" and test("^[0-9]{8}_[0-9]{4}_KST$")) and
+                (.totalCount | type == "number" and . > 0) and
+                .totalCount == .candidateCount and .totalCount == .matchedCount' "$body_file" >/dev/null 2>&1; then
+                jq -c '{triggerId,scheduledUtc,arrivedAt,slotUtc,snapshotId,merged,totalCount,candidateCount,matchedCount}' "$body_file" | tee -a "$GITHUB_STEP_SUMMARY"
+                echo "Publication verified without another collection." | tee -a "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              if [[ "$code" = 401 || "$code" = 403 ]] ||
+                 jq -e '.state == "failed" or .state == "published"' "$body_file" >/dev/null 2>&1; then break; fi
+            done
+            echo "::error::Publication unconfirmed. Check the run ledger before another collection."
+            exit 1
           fi
           if ! jq -e 'type == "object" and .ok == true and
               (.snapshotId | type == "string" and test("^[0-9]{8}_[0-9]{4}_KST$")) and
@@ -101,9 +113,13 @@ jobs:
           report="$(jq -c '
             def counts: {responses, input, cached, output, missingUsage};
             {
-            snapshotId, keywordCount, reusedCount, totalCount, candidateCount, incompleteDetails, durationMs, missedSlots, triggerLagSec, slotUtc, scheduledUtc,
+            snapshotId, keywordCount, reusedCount, totalCount, candidateCount, incompleteDetails, durationMs, missedSlots, triggerLagSec, triggerId, arrivedAt, slotUtc, scheduledUtc,
             modelUsage: (.modelUsage | if type == "object" then
-              {requests, failures, rejected, rateLimited, mini:(.mini | counts),
+              {requests, failures, rejected, rateLimited,
+               transport:(.transport | {attempts,retries,replies,http429,noResponse}),
+               failuresByReason:(.failuresByReason | {auth,quota,rate_limit,unknown429,transport,other}),
+               quotaByScope:(.quotaByScope | {creditBalance,organizationSpend,projectSpend,keySpend,organizationUsage}),
+               mini:(.mini | counts),
                luna:(.luna | counts), other:(.other | counts)} else null end),
             searchHealth: (.searchHealth | if type == "object" then
               {eligibility, tavily: [.tavily[]? | {ordinal, attempts, successes, stopped}], exaReserved, exaDenied} else null end),
@@ -130,7 +146,7 @@ jobs:
           if [ "${GITHUB_EVENT_NAME:-}" = "schedule" ] && [ "${GITHUB_RUN_ATTEMPT:-1}" = 1 ] && [ "${runner_lag:-0}" -lt 900 ] && jq -e '(.triggerLagSec // 0) >= 900' <<<"${report}" >/dev/null; then
             echo "::warning::Snapshot request arrived 15+ minutes after the latest scheduled slot"
           fi
-          if jq -e '(.modelUsage.failures // 0) > 0 or
+          if jq -e '(.modelUsage.failures // 0) > 0 or (.modelUsage.transport.noResponse // 0) > 0 or
             any((.modelUsage.mini, .modelUsage.luna, .modelUsage.other); (.missingUsage // 0) > 0)' <<<"${report}" >/dev/null; then
             echo "::warning::Model request failure or incomplete token counts"
           fi

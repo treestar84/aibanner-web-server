@@ -1097,10 +1097,11 @@ async function planTopicWork(
 
 interface RunSnapshotPipelineOptions {
   mode?: PipelineMode;
+  run?: import("../db/pipeline-guards").RunSlot;
 }
 
 async function runSnapshotPipelineInternal(
-  _options: RunSnapshotPipelineOptions = {}
+  options: RunSnapshotPipelineOptions = {}
 ): Promise<{
   snapshotId: string;
   keywordCount: number;
@@ -1434,7 +1435,7 @@ async function runSnapshotPipelineInternal(
     pipeline_mode: mode,
     updated_at_utc: publishedAt.toISOString(),
     next_update_at_utc: nextUpdateAt,
-  }, entries, sourceResults.flatMap(result => result.checkpoints ?? []), candidates);
+  }, entries, sourceResults.flatMap(result => result.checkpoints ?? []), candidates, options.run);
   const candidateCount = candidates.length;
   recordDiagnostic("candidates", candidateCount === entries.length ? "ok" : "failure", {
     inputCount: entries.length, outputCount: candidateCount,

@@ -49,5 +49,6 @@ export async function claimRun(run: RunSlot): Promise<"claimed" | "published" | 
 export async function finishRun(run: RunSlot, snapshotId: string | null) {
   await sql`UPDATE snapshot_runs SET finished_at=NOW(), snapshot_id=${snapshotId},
     status=${snapshotId ? "published" : "failed"}
-    WHERE mode=${run.mode} AND slot_utc=${run.slot.toISOString()} AND status='running'`;
+    WHERE mode=${run.mode} AND slot_utc=${run.slot.toISOString()} AND status='running'
+      AND trigger_id IS NOT DISTINCT FROM ${run.triggerId}`;
 }

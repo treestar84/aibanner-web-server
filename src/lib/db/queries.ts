@@ -965,6 +965,7 @@ export async function persistSnapshot(
   entries: readonly SnapshotEntry[],
   checkpoints: readonly SourceCheckpoint[],
   candidates: readonly Omit<SnapshotCandidate, "snapshot_id">[],
+  run?: import("./pipeline-guards").RunSlot,
 ): Promise<void> {
   const snapshotId = snapshot.snapshot_id;
   const expectedCount = entries.length;
@@ -1034,11 +1035,27 @@ export async function persistSnapshot(
       WHERE snapshot_id=${snapshotId} AND (SELECT COUNT(*) FROM keywords WHERE snapshot_id=${snapshotId}) = ${expectedCount}
       RETURNING snapshot_id`);
   }
+  // 발행을 선점한 실행만 완료할 수 있다. DB에서 실제로 연결된 후보까지 대조한다.
+  // Neon 일괄 트랜잭션은 커밋 뒤에 결과를 돌려주므로 0건일 때 같은 트랜잭션에서 실패시킨다.
+  if (run) {
+    queries.push(sql`WITH finished AS (
+      UPDATE snapshot_runs r SET status='published', snapshot_id=${snapshotId}, finished_at=NOW()
+      WHERE r.mode=${run.mode} AND r.slot_utc=${run.slot.toISOString()}
+        AND r.trigger_id IS NOT DISTINCT FROM ${run.triggerId} AND r.status='running'
+        AND EXISTS (SELECT 1 FROM snapshots s WHERE s.snapshot_id=${snapshotId}
+          AND s.pipeline_mode=r.mode AND COALESCE(to_jsonb(s)->>'publication_status','completed')='completed')
+        AND (SELECT count(*) FROM snapshot_candidates WHERE snapshot_id=${snapshotId})=${expectedCount}
+        AND (SELECT count(*) FROM keywords k JOIN snapshot_candidates c
+             ON k.snapshot_id=c.snapshot_id AND k.keyword_id=c.keyword_normalized
+             WHERE k.snapshot_id=${snapshotId})=${expectedCount}
+      RETURNING 1
+    ) SELECT 1 / count(*)::int AS verified FROM finished`);
+  }
   // 기본 그래프를 조회하지 못할 때 쓰는 일별 자료도 같은 시점에 공개한다.
   // 자정 직전에 시작해 다음 날 끝난 회차를 위해 DB의 생성일을 기준으로 삼는다.
   queries.push(writeKeywordDailyStats(0));
   const results = await sql.transaction(queries, { isolationLevel: "ReadCommitted" });
-  if (guarded && results.at(-2)?.length !== 1) throw new Error("Snapshot completion count mismatch");
+  if (guarded && results.at(run ? -3 : -2)?.length !== 1) throw new Error("Snapshot completion count mismatch");
 }
 
 // ─── Keyword queries ──────────────────────────────────────────────────────────

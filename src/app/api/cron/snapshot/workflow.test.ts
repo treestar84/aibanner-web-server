@@ -14,12 +14,16 @@ const complete = {
 };
 
 // 실행 중인 배포를 호출하지 않고 워크플로의 실제 셸과 jq 검사를 거친다.
-function exercise(payload: unknown, code = 200, schedule = "", attempt = 1) {
+function exercise(payload: unknown, code = 200, schedule = "", attempt = 1, observed?: unknown) {
   const dir = mkdtempSync(join(tmpdir(), "snapshot-workflow-"));
   try {
     const response = typeof payload === "string" ? payload : JSON.stringify(payload);
     const run = spawnSync("bash", ["-c", `
       curl() {
+        if [[ "$*" = *"/snapshot/status"* && -n "$OBSERVED" ]]; then
+          RESPONSE="$OBSERVED"
+          CODE=200
+        fi
         while [ "$#" -gt 0 ]; do
           if [ "$1" = "-o" ]; then printf '%s' "$RESPONSE" > "$2"; fi
           shift
@@ -32,7 +36,7 @@ function exercise(payload: unknown, code = 200, schedule = "", attempt = 1) {
     `], {
       encoding: "utf8",
       env: {
-        NODE_ENV: "test", GITHUB_RUN_ID: "1234567890", GITHUB_EVENT_NAME: "schedule", PATH: process.env.PATH, RESPONSE: response, CODE: String(code),
+        NODE_ENV: "test", GITHUB_RUN_ID: "1234567890", GITHUB_EVENT_NAME: "schedule", PATH: process.env.PATH, OBSERVED: observed ? JSON.stringify(observed) : "", RESPONSE: response, CODE: String(code),
         SCHEDULE_EXPR: schedule, GITHUB_RUN_ATTEMPT: String(attempt),
         APP_URL: "https://example.invalid", CRON_SECRET: "hidden-secret",
         TMPDIR: dir, GITHUB_STEP_SUMMARY: join(dir, "summary"),
@@ -40,7 +44,7 @@ function exercise(payload: unknown, code = 200, schedule = "", attempt = 1) {
     });
     const log = run.stdout + run.stderr + readFileSync(join(dir, "summary"), "utf8");
     assert.doesNotMatch(log, /hidden-secret|private-body/);
-    return { log, status: run.status, attempts: log.match(/attempt=/g)?.length };
+    return { log, status: run.status, attempts: log.match(/attempt=/g)?.length ?? 0, checks: log.match(/status-check=/g)?.length ?? 0 };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -108,17 +112,38 @@ test("저장 누락이나 잘못된 성공 응답은 작업을 실패 처리하�
   }
 });
 
-test("인증 실패는 한 번만 요청하고 일시적인 HTTP 오류만 재시도한다", () => {
+test("인증 실패는 즉시 종료하고 일시 오류는 상태만 재확인한다", () => {
   for (const code of [401, 429, 503]) {
     const run = exercise("private-body", code);
     assert.equal(run.status, 1);
-    assert.equal(run.attempts, code === 401 ? 1 : 3);
+    assert.equal(run.attempts, 1);
+    assert.equal(run.checks, code === 401 ? 0 : 3);
+  }
+});
+
+const verified = {
+  ...complete, triggerId: "1234567890", state: "published", matchedCount: 20, extra: "private-body",
+};
+
+test("응답 유실·재실행 시 같은 실행 ID와 일치하는 실제 후보만 인정한다", () => {
+  for (const code of [0, 409, 429, 503]) {
+    const recovered = exercise("private-body", code, "", 1, verified);
+    assert.equal(recovered.status, 0, recovered.log);
+    assert.equal(recovered.attempts, 1);
+    assert.equal(recovered.checks, 1);
+  }
+  const repeated = exercise("private-body", 200, "10 0 * * *", 2, verified);
+  assert.equal(repeated.status, 0);
+  assert.equal(repeated.attempts, 0);
+  assert.equal(repeated.checks, 1);
+  for (const mismatch of [{ matchedCount: 2 }, { triggerId: "98" }, { state: "failed" }]) {
+    assert.equal(exercise("", 503, "", 1, { ...verified, ...mismatch }).status, 1);
   }
 });
 
 test("동일 회차 건너뛰기는 한 번만 처리하고 임의 성공 응답은 거절한다", () => {
   for (const skipped of ["already_current", "already_published"]) {
-    const run = exercise({ ok: true, skipped });
+    const run = exercise({ ok: true, skipped }, 200, "", 1, verified);
     assert.equal(run.status, 0);
     assert.equal(run.attempts, 1);
   }
@@ -133,11 +158,14 @@ test("모델 사용량과 검색 횟수는 집계만 남기고 불완전한 사�
     ...complete,
     searchHealth: { eligibility: ["empty", "ready"], tavily: [{ ordinal: 2, attempts: 18,
       successes: 18, apiKey: "private-body" }], exaReserved: 0 },
-    modelUsage: { requests: 3, failures: 1, luna: { input: 20, cached: 10, output: 5,
+    modelUsage: { requests: 3, failures: 1, transport: { attempts: 4, retries: 1, token: "private-body" },
+      quotaByScope: { keySpend: 1, extra: "private-body" }, luna: { input: 20, cached: 10, output: 5,
       missingUsage: 1, prompt: "private-body" }, error: "private-body" },
   });
   assert.equal(observed.status, 0, observed.log);
   assert.match(observed.log, /"attempts": 18/);
   assert.match(observed.log, /"cached": 10/);
+  assert.match(observed.log, /"retries": 1/);
+  assert.match(observed.log, /"keySpend": 1/);
   assert.match(observed.log, /::warning::Model request failure/);
 });
