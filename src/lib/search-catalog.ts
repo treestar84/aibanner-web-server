@@ -13,6 +13,28 @@ export function literalSearchPattern(query: string): string {
   return "%" + query.replace(/[\\%_]/g, "\\$&") + "%";
 }
 
+// 검색어, SQL, 접속 정보가 들어갈 수 있는 원문은 출력하지 않는다.
+function failureKind(error: unknown): string {
+  const pending = [error];
+  const seen = new Set<unknown>();
+  let kind = "unexpected";
+  while (pending.length && seen.size < 8) {
+    const current = pending.pop();
+    if (!current || typeof current !== "object" || seen.has(current)) continue;
+    seen.add(current);
+    const { name, code, sourceError, cause } = current as Record<string, unknown>;
+    if (code === "57014") return "statement_cancelled";
+    if (name === "TimeoutError" || code === "ETIMEDOUT" || code === "UND_ERR_CONNECT_TIMEOUT") {
+      return "transport_timeout";
+    }
+    if (name === "AbortError") kind = "transport_cancelled";
+    else if (sourceError && kind !== "transport_cancelled") kind = "transport_failure";
+    else if (name === "NeonDbError" && kind === "unexpected") kind = "database_failure";
+    pending.push(sourceError, cause);
+  }
+  return kind;
+}
+
 export function createCatalogSearchHandler(
   isEnabled: () => boolean,
   load: (query: string) => Promise<CatalogRecord | null>,
@@ -34,17 +56,20 @@ export function createCatalogSearchHandler(
       return Response.json({ error: "Invalid search parameters" }, { status: 400, headers });
     }
 
+    const started = Date.now();
+    const failed = (kind: string) => {
+      console.warn(`[search/catalog] stored lookup unavailable kind=${kind} elapsedMs=${Date.now() - started}`);
+      return unavailable();
+    };
     try {
       const result = await load(query);
-      if (!result) return unavailable();
+      if (!result) return failed("no_snapshot");
       if (!result.keyword) {
         return Response.json({ status: "empty", snapshotId: result.snapshotId }, { headers });
       }
       return Response.json(toPayload(result.keyword, result, lang, limit), { headers });
-    } catch {
-      // Search terms and database errors can contain user input.
-      console.warn("[search/catalog] stored lookup unavailable");
-      return unavailable();
+    } catch (error) {
+      return failed(failureKind(error));
     }
   };
 }

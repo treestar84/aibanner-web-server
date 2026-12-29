@@ -41,3 +41,35 @@ test("catalog misses and nameless source coverage are separate from outages", as
 test("catalog handles SQL wildcard characters literally inside the search term", () => {
   assert.equal(literalSearchPattern(String.raw`a%_\b`), String.raw`%a\%\_\\b%`);
 });
+
+test("catalog diagnostics separate lookup errors without logging the search or provider message", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (...args: unknown[]) => { warnings.push(JSON.stringify(args)); });
+  const marker = "private-query-value";
+  for (const [kind, problem] of [
+    ["transport_timeout", { sourceError: new DOMException(marker, "TimeoutError") }],
+    ["transport_timeout", { sourceError: new Error(marker, { cause: new DOMException(marker, "TimeoutError") }) }],
+    ["transport_timeout", { cause: { code: "UND_ERR_CONNECT_TIMEOUT" } }],
+    ["transport_cancelled", { sourceError: { name: "AbortError" } }],
+    ["transport_failure", { sourceError: new Error(marker) }],
+    ["statement_cancelled", { code: "57014", detail: marker }],
+    ["statement_cancelled", { name: "NeonDbError", cause: { code: "57014" } }],
+    ["database_failure", { name: "NeonDbError", message: marker }],
+    ["unexpected", new Error(marker)],
+  ] as const) {
+    let calls = 0;
+    const route = createCatalogSearchHandler(() => true, async () => { calls++; throw problem; });
+    const response = await route(request("q=" + marker));
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("retry-after"), "60");
+    assert.equal(calls, 1);
+    assert.equal((await response.text()).includes(marker), false);
+    assert.ok(warnings.at(-1)?.includes(kind), kind);
+    assert.match(warnings.at(-1)!, /elapsedMs=\d+/);
+    assert.equal(warnings.at(-1)?.includes(marker), false);
+  }
+  const noData = createCatalogSearchHandler(() => true, async () => null);
+  assert.equal((await noData(request("q=" + marker))).status, 503);
+  assert.ok(warnings.at(-1)?.includes("no_snapshot"));
+  assert.equal(warnings.length, 10);
+});
