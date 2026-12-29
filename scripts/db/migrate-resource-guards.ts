@@ -7,13 +7,9 @@ async function migrateResourceGuards() {
   const url = process.env.DATABASE_URL ?? process.env.POSTGRES_URL;
   if (!url) throw new Error("DATABASE_URL or POSTGRES_URL is required");
   const sql = neon(url);
-  const script = readFileSync(
-    join(
-      process.cwd(),
-      "scripts/db/migrations/20261022-resource-guards.sql",
-    ),
-    "utf8",
-  );
+  const script = ["20261022-resource-guards.sql", "20261229-pipeline-guards.sql"]
+    .map((name) => readFileSync(join(process.cwd(), "scripts/db/migrations", name), "utf8"))
+    .join("\n");
   const statements = script
     .split(";")
     .map((s) =>

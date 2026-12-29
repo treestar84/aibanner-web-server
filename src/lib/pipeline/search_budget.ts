@@ -47,7 +47,7 @@ export function remainingCredits(response: TavilyUsageResponse): number | null {
 export async function checkTavilyCredits(
   paused: ReadonlySet<number>,
   keys = resolveTavilyApiKeys(),
-): Promise<{ available: CheckedKey[]; remaining: number | null }> {
+): Promise<{ available: CheckedKey[]; remaining: number | null; eligibility: string[] }> {
   const candidates = keys.map((apiKey, i) => ({ apiKey, ordinal: i + 1 }))
     .filter(k => !paused.has(k.ordinal));
   const startedAt = Date.now();
@@ -76,11 +76,12 @@ export async function checkTavilyCredits(
     requestCount: candidates.length, outputCount: available.length,
     skippedCount: keys.length - available.length, durationMs: Date.now() - startedAt,
   });
-  console.log("[search] eligibility", keys.map((_, i) => {
+  const eligibility = keys.map((_, i) => {
     const key = checked.find(k => k.ordinal === i + 1);
     return paused.has(i + 1) ? "paused" : !key ? "unverified" : key.remaining ? "ready" : "empty";
-  }));
-  return { available, remaining };
+  });
+  console.log("[search] eligibility", eligibility);
+  return { available, remaining, eligibility };
 }
 
 export function calculateRunCredits({ remaining, now, runsPerDay }: {

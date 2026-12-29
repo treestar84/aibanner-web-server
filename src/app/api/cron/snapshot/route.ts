@@ -1,11 +1,8 @@
-import {
-  searchResourceGuardsEnabled,
-  snapshotPublicationEnabled,
-  uploadResourceGuardsEnabled,
-} from "@/lib/deferred-rollout";
+import { snapshotPublicationEnabled } from "@/lib/deferred-rollout";
+import { claimRun, finishRun, type RunSlot } from "@/lib/db/pipeline-guards";
 import { assertSnapshotPublicationSchema, getLatestSnapshotWithKeywords } from "@/lib/db/queries";
 import { acquireLease, pruneResourceGuards, releaseLease } from "@/lib/db/resource-guards";
-import { latestDueSlot, resolveScheduleUtc } from "@/lib/pipeline/schedule";
+import { latestDueSlot, resolveScheduleUtc, secondsSinceDueSlot } from "@/lib/pipeline/schedule";
 import { publishContentBundles } from "@/lib/content/publisher";
 import type { PipelineMode } from "@/lib/pipeline/mode";
 import { NextRequest, NextResponse } from "next/server";
@@ -15,7 +12,8 @@ import {
   runRetentionPolicy,
   type RetentionRunResult,
 } from "@/lib/pipeline/retention";
-import { collectAndStoreYoutubeRecommendations, cleanOldYoutubeVideos } from "@/lib/pipeline/youtube_recommend_source";
+import { collectAndStoreYoutubeRecommendations, type YouTubeCollectionReport } from "@/lib/pipeline/youtube_recommend_source";
+import { describeError } from "@/lib/pipeline/source_report";
 import {
   runTierDemotionBatch,
   runPostSurvivalPointsBatch,
@@ -39,11 +37,18 @@ export async function GET(req: NextRequest) {
   }
 
   const mode = parsePipelineMode(req.nextUrl.searchParams.get("mode"));
-  // 정리할 때가 됐는지는 서버가 정한다. retention=1은 수동 실행용이다.
-  const runRetention =
-    req.nextUrl.searchParams.get("retention") === "1" || (await shouldRunCleanup());
-  if (!snapshotPublicationEnabled()) return runSnapshotCron(mode, runRetention);
-
+  const now = new Date();
+  const triggerId = req.headers.get("x-github-run-id");
+  const scheduledAt = req.headers.get("x-scheduled-at");
+  if ((triggerId !== null && !/^\d{1,24}$/.test(triggerId)) ||
+      (scheduledAt !== null && !/^\d{10}$/.test(scheduledAt))) {
+    return NextResponse.json({ error: "Invalid run metadata" }, { status: 400 });
+  }
+  const run: RunSlot = {
+    mode, triggerId, slot: latestDueSlot(now, resolveScheduleUtc(mode)),
+    scheduled: scheduledAt ? new Date(Number(scheduledAt) * 1000) : null,
+  };
+  const publish = snapshotPublicationEnabled();
   const leaseKey = `snapshot:${mode}`;
   let lease: string | null;
   try {
@@ -58,31 +63,30 @@ export async function GET(req: NextRequest) {
     });
   }
   try {
+    if (publish) await assertSnapshotPublicationSchema();
+    const latest = await getLatestSnapshotWithKeywords(mode);
+    if (latest && new Date(latest.updated_at_utc) >= run.slot) {
+      return NextResponse.json({ ok: true, skipped: "already_current", snapshotId: latest.snapshot_id });
+    }
+    const state = await claimRun(run);
+    if (state === "published") return NextResponse.json({ ok: true, skipped: "already_published" });
+    if (state !== "claimed") {
+      // 전송을 마쳤는지 확신할 수 없는 실행도 일괄 재발행하지 않는다.
+      return NextResponse.json({ error: "Snapshot slot already attempted", state }, { status: 409 });
+    }
+    let runRetention = false;
     try {
-      await assertSnapshotPublicationSchema();
+      runRetention = req.nextUrl.searchParams.get("retention") === "1" || (await shouldRunCleanup());
     } catch {
-      return NextResponse.json({ error: "Pipeline publication schema unavailable" }, { status: 503 });
+      console.warn("[cron/cleanup] state unavailable, deferring maintenance");
     }
-    await pruneResourceGuards().catch((error) => console.error("[cron/guards-prune]", error));
-    if (req.nextUrl.searchParams.get("due") === "1") {
-      const latest = await getLatestSnapshotWithKeywords(mode);
-      const due = latestDueSlot(new Date(), resolveScheduleUtc(mode));
-      if (latest && new Date(latest.updated_at_utc) >= due) {
-        const retention = await runScheduledRetention(runRetention);
-        const tier = await runScheduledTierDemotion(runRetention && retention.retentionError === null);
-        const contentPublication = await publishAfterSnapshot(mode);
-        return NextResponse.json({
-          ok: true, skipped: "already_current", retentionExecuted: runRetention,
-          ...tier, ...retention, contentPublication,
-        });
-      }
-    }
-    return await runSnapshotCron(mode, runRetention, true);
+    if (runRetention) await pruneResourceGuards().catch(() => console.warn("[cron/guards-prune] failed"));
+    return await runSnapshotCron(run, runRetention, publish);
   } catch (error) {
-    console.error("[cron/guarded-snapshot]", error);
+    console.error("[cron/guarded-snapshot]", describeError(error));
     return NextResponse.json({ error: "Pipeline failed" }, { status: 500 });
   } finally {
-    await releaseLease(leaseKey, lease).catch((error) => console.error("[cron/lease-release]", error));
+    await releaseLease(leaseKey, lease).catch((error) => console.error("[cron/lease-release]", describeError(error)));
   }
 }
 
@@ -91,23 +95,28 @@ async function publishAfterSnapshot(mode: PipelineMode) {
   try {
     return await publishContentBundles();
   } catch (error) {
-    console.error("[cron/content-publication]", error);
+    console.error("[cron/content-publication]", describeError(error));
     return { error: "Content publication failed" };
   }
 }
 
-async function runSnapshotCron(mode: PipelineMode, runRetention: boolean, publish = false) {
+async function runSnapshotCron(run: RunSlot, runRetention: boolean, publish: boolean) {
+  const { mode } = run;
   const startedAt = Date.now();
+  const triggerLagSec = secondsSinceDueSlot(new Date(startedAt), resolveScheduleUtc(mode));
+  console.log(`[cron/snapshot] mode=${mode} triggerLagSec=${triggerLagSec}`);
 
-  // YouTube recommend collection (independent of snapshot pipeline)
-  let youtubeResult: { inserted: number; skipped: number } | null = null;
+  // 영상 보관 기한과 삭제 건수는 일일 runRetentionPolicy에서 관리한다.
+  let youtubeResult: YouTubeCollectionReport | null = null;
   let youtubeError: string | null = null;
   try {
     youtubeResult = await collectAndStoreYoutubeRecommendations();
-    await cleanOldYoutubeVideos();
+    if (["failed", "disabled", "partial"].includes(youtubeResult.status)) {
+      console.warn("[cron/youtube]", youtubeResult);
+    }
   } catch (ytErr) {
-    youtubeError = String(ytErr);
-    console.error("[cron/youtube]", ytErr);
+    youtubeError = "YouTube collection failed";
+    console.error("[cron/youtube]", describeError(ytErr));
   }
 
   // 커뮤니티 게시판 주기 배치.
@@ -124,16 +133,14 @@ async function runSnapshotCron(mode: PipelineMode, runRetention: boolean, publis
   try {
     postSurvivalCount = await runPostSurvivalPointsBatch();
   } catch (batchErr) {
-    postSurvivalError = String(batchErr);
-    console.error("[cron/post-survival-points]", batchErr);
+    postSurvivalError = "Post survival batch failed";
+    console.error("[cron/post-survival-points]", describeError(batchErr));
   }
 
   try {
     const result = await runSnapshotPipeline({ mode });
 
-    if (!publish && (searchResourceGuardsEnabled() || uploadResourceGuardsEnabled())) {
-      await pruneResourceGuards().catch((error) => console.error("[cron/guards-prune]", error));
-    }
+    await finishRun(run, result.snapshotId).catch(() => console.warn("[cron/snapshot] status storage failed"));
 
     const retention = await runScheduledRetention(runRetention);
     const tier = await runScheduledTierDemotion(runRetention && retention.retentionError === null);
@@ -146,6 +153,15 @@ async function runSnapshotCron(mode: PipelineMode, runRetention: boolean, publis
       mode: result.mode,
       snapshotId: result.snapshotId,
       keywordCount: result.keywordCount,
+      totalCount: result.totalCount,
+      candidateCount: result.candidateCount,
+      incompleteDetails: result.incompleteDetails,
+      missedSlots: result.missedSlots,
+      triggerLagSec,
+      slotUtc: run.slot.toISOString(),
+      scheduledUtc: run.scheduled?.toISOString() ?? null,
+      sourceHealth: result.sourceHealth,
+      searchHealth: result.searchHealth,
       reusedCount: result.reusedCount,
       newCount: result.keywordCount - result.reusedCount,
       retentionExecuted: runRetention,
@@ -158,9 +174,10 @@ async function runSnapshotCron(mode: PipelineMode, runRetention: boolean, publis
       durationMs,
     });
   } catch (err) {
-    console.error("[cron/snapshot]", err);
+    await finishRun(run, null).catch(() => console.warn("[cron/snapshot] status storage failed"));
+    console.error("[cron/snapshot]", describeError(err));
     return NextResponse.json(
-      { error: "Pipeline failed", detail: String(err), youtube: youtubeResult, youtubeError },
+      { error: "Pipeline failed", youtube: youtubeResult, youtubeError },
       { status: 500 }
     );
   }
@@ -173,8 +190,8 @@ async function runScheduledTierDemotion(cleanupDone: boolean) {
     try {
       tierDemotionCount = await runTierDemotionBatch();
     } catch (batchErr) {
-      tierDemotionError = String(batchErr);
-      console.error("[cron/tier-demotion]", batchErr);
+      tierDemotionError = "Tier demotion batch failed";
+      console.error("[cron/tier-demotion]", describeError(batchErr));
     }
   }
   return { tierDemotionCount, tierDemotionError };
@@ -195,13 +212,13 @@ async function runScheduledRetention(runRetention: boolean) {
       console.log(`[cleanup] deleted ${deletedRows} expired rows`);
       await markCleanupDone(deletedRows);
     } catch (retentionErr) {
-      retentionError = String(retentionErr);
-      console.error("[cron/retention]", retentionErr);
+      retentionError = "Retention failed";
+      console.error("[cron/retention]", describeError(retentionErr));
     }
     try {
       await pruneTelemetry();
     } catch (pruneErr) {
-      console.error("[cron/telemetry-prune]", pruneErr);
+      console.error("[cron/telemetry-prune]", describeError(pruneErr));
     }
   }
   return { retention, retentionError };

@@ -1,3 +1,5 @@
+import { mapWithConcurrency } from "./concurrency";
+import type { SourceStatus } from "./source_report";
 import { sql } from "@/lib/db/client";
 import { listYoutubeRecommendChannels } from "@/lib/db/queries";
 import {
@@ -8,6 +10,17 @@ import {
 
 const YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3";
 const MAX_RESULTS = 50;
+const CHANNEL_CONCURRENCY = 4;
+
+export interface YouTubeCollectionReport {
+  status: SourceStatus;
+  channels: number;
+  failedChannels: number;
+  /** 기존 응답과 같은 의미로 신규 등록과 갱신 모두를 센다. */
+  inserted: number;
+  skipped: number;
+  unknownDuration: number;
+}
 
 interface YouTubeVideoRow {
   video_id: string;
@@ -19,11 +32,6 @@ interface YouTubeVideoRow {
   published_at: string;
   duration_seconds: number | null;
   video_type: YouTubeVideoType;
-}
-
-interface YouTubeApiResponse<T> {
-  items?: T[];
-  error?: { message?: string };
 }
 
 interface PlaylistItem {
@@ -41,142 +49,157 @@ interface VideoItem {
   contentDetails?: { duration?: string };
 }
 
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+interface ChannelDetails {
+  contentDetails?: { relatedPlaylists?: { uploads?: string } };
 }
 
 async function youtubeGet<T>(
   path: string,
   params: Record<string, string>,
   apiKey: string,
-): Promise<T> {
+  deadline: AbortSignal,
+): Promise<T[]> {
+  deadline.throwIfAborted();
   const url = new URL(`${YOUTUBE_API_BASE}/${path}`);
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
   url.searchParams.set("key", apiKey);
-
   const response = await fetch(url, {
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.any([deadline, AbortSignal.timeout(10_000)]),
+    redirect: "error",
     headers: { Accept: "application/json" },
   });
-  const body = (await response.json()) as YouTubeApiResponse<T>;
-  if (!response.ok) {
-    throw new Error(body.error?.message ?? `YouTube API HTTP ${response.status}`);
-  }
-  return body as T;
+  if (!response.ok) throw new Error(`YouTube API HTTP ${response.status}`);
+  const body = await response.json();
+  if (!Array.isArray(body?.items)) throw new Error("Invalid YouTube API response");
+  return body.items;
 }
 
 async function fetchChannelVideos(
-  channel: { channelId: string; name: string },
-  cutoff: Date,
+  channel: { channel_id: string; channel_name: string },
+  cutoff: number,
+  now: number,
   apiKey: string,
-): Promise<YouTubeVideoRow[]> {
-  try {
-    const channelResponse = await youtubeGet<YouTubeApiResponse<{
-      contentDetails?: { relatedPlaylists?: { uploads?: string } };
-    }>>("channels", { part: "contentDetails", id: channel.channelId }, apiKey);
-    const uploadsPlaylistId = channelResponse.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
-    if (!uploadsPlaylistId) return [];
+  deadline: AbortSignal,
+): Promise<{ videos: YouTubeVideoRow[]; skipped: number }> {
+  const [details] = await youtubeGet<ChannelDetails>(
+    "channels", { part: "contentDetails", id: channel.channel_id }, apiKey, deadline,
+  );
+  const uploads = details?.contentDetails?.relatedPlaylists?.uploads;
+  if (!uploads) throw new Error("Missing YouTube uploads playlist");
 
-    const playlistResponse = await youtubeGet<YouTubeApiResponse<PlaylistItem>>(
-      "playlistItems",
-      { part: "snippet,contentDetails", playlistId: uploadsPlaylistId, maxResults: String(MAX_RESULTS) },
-      apiKey,
-    );
-    const recentItems = (playlistResponse.items ?? []).filter((item) => {
-      const publishedAt = item.contentDetails?.videoPublishedAt ?? item.snippet?.publishedAt;
-      return Boolean(item.contentDetails?.videoId && publishedAt && new Date(publishedAt) > cutoff);
+  const items = await youtubeGet<PlaylistItem>(
+    "playlistItems",
+    { part: "snippet,contentDetails", playlistId: uploads, maxResults: String(MAX_RESULTS) },
+    apiKey, deadline,
+  );
+  let skipped = 0;
+  const recent = new Map<string, YouTubeVideoRow>();
+  for (const item of items) {
+    const published = Date.parse(item?.contentDetails?.videoPublishedAt ?? item?.snippet?.publishedAt ?? "");
+    if (published <= cutoff) continue;
+    const id = item?.contentDetails?.videoId;
+    const title = item?.snippet?.title?.trim();
+    if (!id || !/^[\w-]{11}$/.test(id) || !title || !Number.isFinite(published) ||
+        published > now || recent.has(id)) {
+      skipped++;
+      continue;
+    }
+    const thumbs = item.snippet?.thumbnails ?? {};
+    recent.set(id, {
+      video_id: id,
+      channel_id: channel.channel_id,
+      channel_name: item.snippet?.channelTitle?.trim() || channel.channel_name,
+      title,
+      thumbnail_url: thumbs.maxres?.url || thumbs.high?.url || thumbs.medium?.url ||
+        thumbs.default?.url || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+      video_url: `https://www.youtube.com/watch?v=${id}`,
+      published_at: new Date(published).toISOString(),
+      duration_seconds: null,
+      video_type: "unknown",
     });
-    const ids = recentItems.flatMap((item) => item.contentDetails?.videoId ? [item.contentDetails.videoId] : []);
-    if (ids.length === 0) return [];
-
-    const videoResponse = await youtubeGet<YouTubeApiResponse<VideoItem>>(
-      "videos",
-      { part: "contentDetails", id: ids.join(",") },
-      apiKey,
-    );
-    const durations = new Map(
-      (videoResponse.items ?? []).flatMap((video) => video.id
-        ? [[video.id, parseYouTubeIsoDurationSeconds(video.contentDetails?.duration)] as const]
-        : []),
-    );
-
-    return recentItems.flatMap((item) => {
-      const videoId = item.contentDetails?.videoId;
-      const publishedAt = item.contentDetails?.videoPublishedAt ?? item.snippet?.publishedAt;
-      if (!videoId || !publishedAt) return [];
-      const durationSeconds = durations.get(videoId) ?? null;
-      const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
-      const thumbnails = item.snippet?.thumbnails ?? {};
-      return [{
-        video_id: videoId,
-        channel_id: channel.channelId,
-        channel_name: item.snippet?.channelTitle?.trim() || channel.name,
-        title: item.snippet?.title?.trim() || "Untitled YouTube video",
-        thumbnail_url: thumbnails.maxres?.url ?? thumbnails.high?.url ?? thumbnails.medium?.url ?? thumbnails.default?.url ?? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-        video_url: videoUrl,
-        published_at: new Date(publishedAt).toISOString(),
-        duration_seconds: durationSeconds,
-        video_type: classifyYouTubeVideo({ videoUrl, durationSeconds }),
-      }];
-    });
-  } catch (err) {
-    console.warn(`[yt-recommend] Failed to fetch ${channel.name}: ${errorMessage(err)}`);
-    return [];
   }
+  if (!recent.size) return { videos: [], skipped };
+
+  const videos = await youtubeGet<VideoItem>(
+    "videos", { part: "contentDetails", id: [...recent.keys()].join(",") }, apiKey, deadline,
+  );
+  const available = new Map(videos.map((video) => [video.id, video.contentDetails?.duration]));
+  const rows: YouTubeVideoRow[] = [];
+  for (const [id, row] of recent) {
+    // 목록 조회 직후 비공개·삭제된 영상은 공개 추천에 넣지 않는다.
+    if (!available.has(id)) {
+      skipped++;
+      continue;
+    }
+    const seconds = parseYouTubeIsoDurationSeconds(available.get(id));
+    if (seconds != null && seconds > 0 && seconds <= 2147483647) {
+      row.duration_seconds = seconds;
+      row.video_type = classifyYouTubeVideo({ videoUrl: row.video_url, durationSeconds: seconds });
+    }
+    rows.push(row);
+  }
+  return { videos: rows, skipped };
+}
+
+async function storeVideos(videos: YouTubeVideoRow[]): Promise<number> {
+  if (!videos.length) return 0;
+  const saved = await sql`
+    INSERT INTO youtube_videos (
+      video_id, channel_id, channel_name, title, thumbnail_url, video_url,
+      published_at, duration_seconds, video_type
+    )
+    SELECT video_id, channel_id, channel_name, title, thumbnail_url, video_url,
+           published_at, duration_seconds, video_type
+    FROM jsonb_populate_recordset(NULL::youtube_videos, ${JSON.stringify(videos)}::jsonb)
+    ON CONFLICT (video_id) DO UPDATE SET
+      channel_id = EXCLUDED.channel_id,
+      channel_name = EXCLUDED.channel_name,
+      title = EXCLUDED.title,
+      thumbnail_url = EXCLUDED.thumbnail_url,
+      video_url = EXCLUDED.video_url,
+      published_at = EXCLUDED.published_at,
+      duration_seconds = COALESCE(EXCLUDED.duration_seconds, youtube_videos.duration_seconds),
+      video_type = CASE WHEN EXCLUDED.video_type = 'unknown' THEN youtube_videos.video_type
+                        ELSE EXCLUDED.video_type END
+    RETURNING video_id
+  `;
+  return saved.length;
 }
 
 export async function collectAndStoreYoutubeRecommendations(
   windowHours = 72,
-): Promise<{ inserted: number; skipped: number }> {
+): Promise<YouTubeCollectionReport> {
   const apiKey = process.env.YOUTUBE_DATA_API_KEY?.trim();
   if (!apiKey) {
-    console.warn("[yt-recommend] YOUTUBE_DATA_API_KEY is not configured; official API collection skipped");
-    return { inserted: 0, skipped: 0 };
+    return { status: "disabled", channels: 0, failedChannels: 0, inserted: 0, skipped: 0, unknownDuration: 0 };
   }
-
-  const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000);
-  let inserted = 0;
-  let skipped = 0;
+  const now = Date.now();
+  const cutoff = now - windowHours * 3_600_000;
   const channels = await listYoutubeRecommendChannels();
-
-  for (const channel of channels.map((item) => ({ channelId: item.channel_id, name: item.channel_name }))) {
-    const videos = await fetchChannelVideos(channel, cutoff, apiKey);
-    console.log(`[yt-recommend] ${channel.name}: ${videos.length} videos found`);
-
-    for (const video of videos) {
-      try {
-        await sql`
-          INSERT INTO youtube_videos (
-            video_id, channel_id, channel_name, title, thumbnail_url, video_url,
-            published_at, duration_seconds, video_type
-          ) VALUES (
-            ${video.video_id}, ${video.channel_id}, ${video.channel_name}, ${video.title},
-            ${video.thumbnail_url}, ${video.video_url}, ${video.published_at},
-            ${video.duration_seconds}, ${video.video_type}
-          )
-          ON CONFLICT (video_id) DO UPDATE SET
-            title = EXCLUDED.title,
-            thumbnail_url = EXCLUDED.thumbnail_url,
-            duration_seconds = EXCLUDED.duration_seconds,
-            video_type = EXCLUDED.video_type
-        `;
-        inserted++;
-      } catch (err) {
-        console.warn(`[yt-recommend] Failed to insert ${video.video_id}: ${errorMessage(err)}`);
-        skipped++;
-      }
+  // 보조 수집 지연이 본문 수집의 300초 실행 시간을 잠식하지 않도록 한다.
+  const deadline = AbortSignal.timeout(35_000);
+  const results = await mapWithConcurrency(channels, CHANNEL_CONCURRENCY, (channel) =>
+    fetchChannelVideos(channel, cutoff, now, apiKey, deadline),
+  );
+  let failedChannels = 0;
+  let skipped = 0;
+  const unique = new Map<string, YouTubeVideoRow>();
+  for (const result of results) {
+    if (result.status === "rejected") {
+      failedChannels++;
+      continue;
+    }
+    skipped += result.value.skipped;
+    for (const video of result.value.videos) {
+      if (unique.has(video.video_id)) skipped++;
+      else unique.set(video.video_id, video);
     }
   }
-
-  return { inserted, skipped };
-}
-
-export async function cleanOldYoutubeVideos(
-  retentionDays = 90,
-): Promise<number> {
-  const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000);
-  const result = await sql`
-    DELETE FROM youtube_videos WHERE published_at < ${cutoff.toISOString()}
-  `;
-  return Array.isArray(result) ? result.length : 0;
+  const videos = [...unique.values()];
+  const unknownDuration = videos.filter((row) => row.duration_seconds == null).length;
+  const inserted = await storeVideos(videos);
+  const status = failedChannels > 0 && failedChannels === channels.length ? "failed"
+    : failedChannels || skipped || unknownDuration ? "partial"
+    : inserted ? "ok" : "empty";
+  return { status, channels: channels.length, failedChannels, inserted, skipped, unknownDuration };
 }

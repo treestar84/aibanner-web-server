@@ -1,0 +1,128 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { defaultScheduleUtcForMode, parseScheduleUtc } from "@/lib/pipeline/schedule";
+
+const workflow = readFileSync(new URL("../../../../../.github/workflows/cron_realtime.yml", import.meta.url), "utf8");
+const script = workflow.split("        run: |\n")[1].replace(/^          /gm, "");
+const complete = {
+  ok: true, snapshotId: "20261226_2151_KST", keywordCount: 10, totalCount: 20, candidateCount: 20,
+  sourceHealth: [{ key: "rss", status: "ok", count: 25 }],
+};
+
+// 실행 중인 배포를 호출하지 않고 워크플로의 실제 셸과 jq 검사를 거친다.
+function exercise(payload: unknown, code = 200, schedule = "", attempt = 1) {
+  const dir = mkdtempSync(join(tmpdir(), "snapshot-workflow-"));
+  try {
+    const response = typeof payload === "string" ? payload : JSON.stringify(payload);
+    const run = spawnSync("bash", ["-c", `
+      curl() {
+        while [ "$#" -gt 0 ]; do
+          if [ "$1" = "-o" ]; then printf '%s' "$RESPONSE" > "$2"; fi
+          shift
+        done
+        printf '%s' "$CODE"
+      }
+      sleep() { :; }
+      date() { printf '%s' "${Date.parse("2026-12-27T06:14:00Z") / 1000}"; }
+      ${script}
+    `], {
+      encoding: "utf8",
+      env: {
+        NODE_ENV: "test", GITHUB_RUN_ID: "1234567890", GITHUB_EVENT_NAME: "schedule", PATH: process.env.PATH, RESPONSE: response, CODE: String(code),
+        SCHEDULE_EXPR: schedule, GITHUB_RUN_ATTEMPT: String(attempt),
+        APP_URL: "https://example.invalid", CRON_SECRET: "hidden-secret",
+        TMPDIR: dir, GITHUB_STEP_SUMMARY: join(dir, "summary"),
+      },
+    });
+    const log = run.stdout + run.stderr + readFileSync(join(dir, "summary"), "utf8");
+    assert.doesNotMatch(log, /hidden-secret|private-body/);
+    return { log, status: run.status, attempts: log.match(/attempt=/g)?.length };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("기존 네 시각을 유지하고 다음 예약을 지난 실행도 본래 예정 시각과 비교한다", () => {
+  const entries = Array.from(workflow.matchAll(/^    - cron: "([^"]+)"/gm), (m) => m[1]);
+  const expected = parseScheduleUtc(undefined, defaultScheduleUtcForMode());
+  assert.deepEqual(entries, expected.map(({ minute, hour }) => `${minute} ${hour} * * *`));
+  assert.match(workflow, /SCHEDULE_EXPR: \$\{\{ github\.event\.schedule \}\}/);
+  const onTime = exercise(complete, 200, entries[3]);
+  assert.equal(onTime.status, 0, onTime.log);
+  assert.match(onTime.log, /slotKst=15:10 runnerLagSec=240/);
+  assert.doesNotMatch(onTime.log, /::warning::/);
+  // 서버에서 가장 최근 06:10과 비교하면 4분밖에 늦지 않은 것으로 보인다.
+  const late = exercise({ ...complete, triggerLagSec: 240 }, 200, entries[0]);
+  assert.match(late.log, /slotKst=09:10 runnerLagSec=21840/);
+  assert.match(late.log, /::warning::Scheduled run/);
+  assert.equal(late.attempts, 1);
+  assert.doesNotMatch(exercise(complete, 200, entries[0], 2).log, /runnerLagSec/);
+  assert.doesNotMatch(exercise(complete, 200, "private-body").log, /runnerLagSec/);
+});
+
+test("워크플로가 공개 회차와 후보 저장 수를 확인하고 부분 실패·발행 공백을 경고한다", () => {
+  const healthy = exercise(complete);
+  assert.equal(healthy.status, 0, healthy.log);
+  assert.doesNotMatch(healthy.log, /::warning::/);
+  assert.match(healthy.log, /"candidateCount": 20/);
+  const degraded = exercise({
+    ...complete, missedSlots: 2, triggerLagSec: 900, incompleteDetails: 1, youtubeError: "private-body",
+    sourceHealth: [{ key: "youtube", status: "partial", count: 4, partCount: 19, problemCount: 3, message: "private-body" }],
+  });
+  assert.equal(degraded.status, 0);
+  assert.match(degraded.log, /::warning::Scheduled/);
+  assert.match(degraded.log, /::warning::Snapshot request/);
+  assert.match(degraded.log, /::warning::Missing sources/);
+  assert.match(degraded.log, /::warning::Source/);
+  assert.match(degraded.log, /"partCount": 19/);
+  assert.match(degraded.log, /"problemCount": 3/);
+  for (const status of ["disabled", "partial", "failed"]) {
+    const run = exercise({
+      ...complete, youtube: { status, channels: 26, failedChannels: 1, message: "private-body" },
+    });
+    assert.equal(run.status, 0);
+    assert.match(run.log, /::warning::Source/);
+    assert.match(run.log, /"failedChannels": 1/);
+  }
+  const noUploads = exercise({ ...complete, youtube: { status: "empty" } });
+  assert.doesNotMatch(noUploads.log, /::warning::/);
+  const legacy = exercise({ ok: true, snapshotId: complete.snapshotId, keywordCount: 10 });
+  assert.equal(legacy.status, 0);
+  assert.match(legacy.log, /::warning::Deployed/);
+});
+
+test("저장 누락이나 잘못된 성공 응답은 작업을 실패 처리하고 유료 수집을 반복하지 않는다", () => {
+  for (const body of [
+    { ...complete, candidateCount: 4 }, { ...complete, candidateCount: null },
+    { ...complete, keywordCount: 0 }, { ...complete, ok: false }, { ...complete, snapshotId: "" },
+    "<html>private-body</html>", "", {},
+  ]) {
+    const run = exercise(body);
+    assert.equal(run.status, 1);
+    assert.equal(run.attempts, 1);
+    assert.match(run.log, /::error::/);
+  }
+});
+
+test("인증 실패는 한 번만 요청하고 일시적인 HTTP 오류만 재시도한다", () => {
+  for (const code of [401, 429, 503]) {
+    const run = exercise("private-body", code);
+    assert.equal(run.status, 1);
+    assert.equal(run.attempts, code === 401 ? 1 : 3);
+  }
+});
+
+test("동일 회차 건너뛰기는 한 번만 처리하고 임의 성공 응답은 거절한다", () => {
+  for (const skipped of ["already_current", "already_published"]) {
+    const run = exercise({ ok: true, skipped });
+    assert.equal(run.status, 0);
+    assert.equal(run.attempts, 1);
+  }
+  assert.equal(exercise({ ok: true, skipped: "unknown" }).status, 1);
+  assert.equal(exercise("private-body", 409).attempts, 1);
+  assert.match(workflow, /x-github-run-id/);
+});

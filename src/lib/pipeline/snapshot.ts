@@ -983,13 +983,20 @@ function dropUnrelatedOrigins(keyword: string, sources: readonly Source[]): Sour
   });
 }
 
+interface SearchHealth {
+  eligibility: string[];
+  tavily: ReturnType<TavilyPool["stats"]>;
+  exaReserved: number;
+  exaDenied: number;
+}
+
 /** 상위 소식마다 다시 쓸지, 이어 쓸지, 새로 조사할지와 유료 검색 횟수를 정한다. */
 async function planTopicWork(
   ranked: readonly RankedKeywordWithDelta[],
   allItems: readonly RssItem[],
   history: readonly Snapshot[],
   now: Date
-): Promise<{ workById: Map<string, TopicWork>; pool?: TavilyPool }> {
+): Promise<{ workById: Map<string, TopicWork>; searchHealth: () => SearchHealth }> {
   const reusable = indexReusableTopics(
     await getSummarizedKeywords(history.map((snapshot) => snapshot.snapshot_id)),
     now
@@ -1040,13 +1047,21 @@ async function planTopicWork(
       keywordId: keyword.keywordId,
       originDomainCount: new Set(eventContext.articles.map((article) => article.domain)).size,
     }));
-  const { available, remaining } = needs.length
+  const { available, remaining, eligibility = [] } = needs.length
     ? await checkTavilyCredits(await pausedSearchKeys())
-    : { available: [], remaining: 0 };
+    : { available: [], remaining: 0, eligibility: [] };
   const tavilyCredits = calculateRunCredits({ remaining, now, runsPerDay: resolveScheduleUtc().length });
   const pool = tavilyCredits > 0 ? createTavilyPool(available, pauseSearchKey) : undefined;
   const exaLimit = isExaEnabled() ? EXA_SEARCHES_PER_RUN : 0;
-  const reserveExa = createExaReservation(reserveExaSearch);
+  const reserve = createExaReservation(reserveExaSearch);
+  let exaReserved = 0;
+  let exaDenied = 0;
+  const reserveExa = async () => {
+    const allowed = await reserve();
+    if (allowed) exaReserved++;
+    else exaDenied++;
+    return allowed;
+  };
   const credits = pool ? tavilyCredits : exaLimit;
   const searches = allocateSearches(needs, credits);
   const exaSearches = allocateSearches(needs, Math.min(credits, exaLimit));
@@ -1060,7 +1075,7 @@ async function planTopicWork(
   );
 
   return {
-    pool,
+    searchHealth: () => ({ eligibility, tavily: pool?.stats() ?? [], exaReserved, exaDenied }),
     workById: new Map(
       drafts.map(({ keyword, eventContext, stored }) => [
         keyword.keywordId,
@@ -1093,6 +1108,7 @@ async function runSnapshotPipelineInternal(
   candidateCount: number;
   incompleteDetails: number;
   missedSlots: number;
+  searchHealth: SearchHealth;
   sourceHealth: (Pick<SourceResult, "key" | "status" | "partCount" | "problemCount"> & { count: number })[];
   mode: PipelineMode;
 }> {
@@ -1319,7 +1335,7 @@ async function runSnapshotPipelineInternal(
 
   // 7) 소식마다 할 일을 먼저 정한다. 유료 검색을 순위 순서대로 나눠 주고, 새 키워드의 이름
   // 번역을 한 번에 모아 부르기 위해서다.
-  const { workById, pool } = await planTopicWork(detailedRanked, allItems, historySnapshots, now);
+  const { workById, searchHealth } = await planTopicWork(detailedRanked, allItems, historySnapshots, now);
   const newDetailedKeywordTexts = detailedRanked
     .filter((item) => !workById.get(item.keyword.keywordId)?.stored)
     .map((item) => item.keyword.keyword);
@@ -1347,7 +1363,7 @@ async function runSnapshotPipelineInternal(
     }
   );
 
-  if (pool) console.log("[search] key activity", pool.stats());
+  console.log("[search] key activity", searchHealth());
 
   // 9) 나머지 키워드는 검색 화면 노출용으로 준비한다.
   console.log("[snapshot] Step 9: Preparing lightweight keywords for search chips...");
@@ -1432,6 +1448,7 @@ async function runSnapshotPipelineInternal(
   return {
     snapshotId, keywordCount, reusedCount, mode,
     totalCount: entries.length, candidateCount, incompleteDetails, missedSlots,
+    searchHealth: searchHealth(),
     sourceHealth: sourceResults.map(({ key, status, items, partCount, problemCount }) => ({
       key, status, count: items.length, partCount, problemCount,
     })),
