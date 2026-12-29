@@ -1,9 +1,6 @@
 import { createHmac } from "node:crypto";
-import {
-  claimKeywordViewEvent,
-  getKeywordInLatestSnapshot,
-  incrementKeywordViewCountBatch,
-} from "@/lib/db/queries";
+import { getActiveManualKeywordIds, recordKeywordViews } from "@/lib/db/queries";
+import { isManualKeywordId } from "@/lib/manual-keywords";
 
 const VIEW_BUCKET_MS = 60 * 60 * 1000;
 const MAX_KEYWORD_IDS = 20;
@@ -45,24 +42,13 @@ export async function trackKeywordViews(
   keywordIds: string[],
 ): Promise<{ counted: number; valid: string[]; trackingEnabled: boolean }> {
   const viewerHash = getViewerHash(request);
-  const valid = (
-    await Promise.all(keywordIds.map((id) => getKeywordInLatestSnapshot(id)))
-  ).flatMap((keyword) => (keyword ? [keyword.keyword_id] : []));
-
-  // 비밀 키가 없을 때 조회수를 올리면 임의 POST로 순위를 조작할 수 있으므로 안전하게 집계를 중단한다.
-  if (!viewerHash || valid.length === 0) {
-    return { counted: 0, valid, trackingEnabled: Boolean(viewerHash) };
-  }
-
-  const bucket = currentBucket();
-  const claimed = (
-    await Promise.all(
-      valid.map(async (keywordId) =>
-        (await claimKeywordViewEvent(keywordId, viewerHash, bucket)) ? keywordId : null,
-      ),
-    )
-  ).flatMap((keywordId) => (keywordId ? [keywordId] : []));
-
-  if (claimed.length > 0) await incrementKeywordViewCountBatch(claimed);
-  return { counted: claimed.length, valid, trackingEnabled: true };
+  const ids = normalizeKeywordIds(keywordIds);
+  const active = ids.some(isManualKeywordId) ? await getActiveManualKeywordIds("realtime") : null;
+  const visible = active ? ids.filter((id) => !isManualKeywordId(id) || active.has(id)) : ids;
+  const results = await recordKeywordViews(visible, viewerHash, currentBucket());
+  return {
+    counted: results.filter((row) => row.counted).length,
+    valid: results.map((row) => row.keyword_id),
+    trackingEnabled: Boolean(viewerHash),
+  };
 }

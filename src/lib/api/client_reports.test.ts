@@ -59,6 +59,14 @@ test("parseErrorItems: stack은 상한 길이로 잘린다", () => {
   assert.equal(items[0].stack.length, MAX_STACK_LENGTH);
 });
 
+test("스택에 PostgreSQL이 저장하지 못하는 NUL이 있어도 줄바꿈과 다른 항목은 보존한다", () => {
+  const items = parseErrorItems([
+    { fingerprint: "fp", message: "example", stack: "first\0line\nnext" },
+    { fingerprint: "other", message: "example", stack: "other" },
+  ]);
+  assert.deepEqual(items.map((x) => x.stack), ["first line\nnext", "other"]);
+});
+
 test("parseEventItems: 이름 화이트리스트 검증 + 동일 이름 병합", () => {
   const items = parseEventItems([
     { name: "screen_home", count: 2 },
@@ -80,4 +88,10 @@ test("parseEventItems: 배치 상한 초과분은 무시한다", () => {
 test("parseEventItems: 배열이 아니면 빈 배열", () => {
   assert.deepEqual(parseEventItems(null), []);
   assert.deepEqual(parseEventItems({}), []);
+});
+
+test("잘린 UTF-16은 같은 묶음의 다른 신고를 무효화하지 않는다", () => {
+  const [item] = parseErrorItems([{ fingerprint: "fp", message: "👍".repeat(250), stack: "x".repeat(7999) + "🔔" }]);
+  assert.equal(item.message, "👍".repeat(250));
+  assert.equal(item.stack, "x".repeat(7999) + "\uFFFD");
 });

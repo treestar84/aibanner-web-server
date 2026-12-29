@@ -1210,10 +1210,6 @@ export async function getPublicKeywordForPage(
   return rows[0] ?? null;
 }
 
-export async function getKeywordInLatestSnapshot(keywordId: string) {
-  return getPublicKeywordForPage(keywordId, null);
-}
-
 function detectAliasLang(alias: string): "ko" | "en" {
   if (/[\uAC00-\uD7AF\u3130-\u318F\u1100-\u11FF]/.test(alias)) return "ko";
   return "en";
@@ -1636,50 +1632,46 @@ export async function incrementSearchRequestCount(): Promise<void> {
   `;
 }
 
-export async function incrementKeywordViewCount(
-  keywordId: string,
-): Promise<void> {
-  const normalized = keywordId.trim();
-  if (!normalized) return;
-
-  await sql`
-    INSERT INTO keyword_view_counts (
-      keyword_id,
-      view_count,
-      last_viewed_at,
-      created_at,
-      updated_at
+/** 조회 자격 확인, 시간대 내 중복 방지, 누적 증가를 한 문장으로 커밋한다.
+ * 증가가 실패한 경우에도 재시도할 수 있도록 이벤트만 따로 남기지 않는다.
+ */
+export async function recordKeywordViews(
+  ids: readonly string[],
+  viewerHash: string | null,
+  bucket: Date,
+): Promise<{ keyword_id: string; counted: boolean }[]> {
+  if (ids.length === 0) return [];
+  return (await sql`
+    WITH requested AS (
+      SELECT keyword_id, MIN(position) AS ordinal
+      FROM unnest(${ids}::text[]) WITH ORDINALITY AS input(keyword_id, position)
+      GROUP BY keyword_id
+    ), valid AS (
+      SELECT r.* FROM requested r WHERE EXISTS (
+        SELECT 1 FROM keywords k JOIN snapshots s USING (snapshot_id)
+        WHERE k.keyword_id = r.keyword_id AND s.pipeline_mode = 'realtime'
+          AND COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed'
+      )
+    ), claimed AS (
+      INSERT INTO keyword_view_events (keyword_id, viewer_hash, bucket_start)
+      SELECT keyword_id, ${viewerHash}::text, ${bucket.toISOString()}::timestamptz
+      FROM valid WHERE ${viewerHash}::text IS NOT NULL
+      ORDER BY keyword_id
+      ON CONFLICT (keyword_id, viewer_hash, bucket_start) DO NOTHING
+      RETURNING keyword_id
+    ), counted AS (
+      INSERT INTO keyword_view_counts (keyword_id, view_count, last_viewed_at, created_at, updated_at)
+      SELECT keyword_id, 1, NOW(), NOW(), NOW() FROM claimed ORDER BY keyword_id
+      ON CONFLICT (keyword_id) DO UPDATE
+      SET view_count = keyword_view_counts.view_count + 1,
+          last_viewed_at = GREATEST(keyword_view_counts.last_viewed_at, EXCLUDED.last_viewed_at),
+          updated_at = GREATEST(keyword_view_counts.updated_at, EXCLUDED.updated_at)
+      RETURNING keyword_id
     )
-    VALUES (${normalized}, 1, NOW(), NOW(), NOW())
-    ON CONFLICT (keyword_id) DO UPDATE
-    SET view_count = keyword_view_counts.view_count + 1,
-        last_viewed_at = NOW(),
-        updated_at = NOW()
-  `;
-}
-
-export async function incrementKeywordViewCountBatch(
-  keywordIds: string[],
-): Promise<void> {
-  const normalized = [
-    ...new Set(keywordIds.map((id) => id.trim()).filter(Boolean)),
-  ];
-  if (!normalized.length) return;
-  await Promise.all(normalized.map((id) => incrementKeywordViewCount(id)));
-}
-
-export async function claimKeywordViewEvent(
-  keywordId: string,
-  viewerHash: string,
-  bucketStart: Date,
-): Promise<boolean> {
-  const rows = (await sql`
-    INSERT INTO keyword_view_events (keyword_id, viewer_hash, bucket_start)
-    VALUES (${keywordId}, ${viewerHash}, ${bucketStart.toISOString()})
-    ON CONFLICT (keyword_id, viewer_hash, bucket_start) DO NOTHING
-    RETURNING keyword_id
-  `) as { keyword_id: string }[];
-  return rows.length > 0;
+    SELECT v.keyword_id, c.keyword_id IS NOT NULL AS counted
+    FROM valid v LEFT JOIN counted c USING (keyword_id)
+    ORDER BY v.ordinal
+  `) as { keyword_id: string; counted: boolean }[];
 }
 
 // ─── Snapshot candidates (ranking simulator) ─────────────────────────────────

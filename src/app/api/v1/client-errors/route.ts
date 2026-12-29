@@ -18,14 +18,21 @@ export async function POST(req: NextRequest) {
     if (!meta) {
       return NextResponse.json({ error: "Invalid client meta" }, { status: 400 });
     }
-    const items = parseErrorItems((body as Record<string, unknown>).errors);
+    const payload = body as Record<string, unknown>;
+    const raw = payload.errors;
+    const items = parseErrorItems(raw);
+    // 새 앱은 한 묶음 전체를 확인한 뒤에만 대기열에서 제거한다.
+    // 구버전의 상한 초과 요청은 기존 수신 규약을 유지한다.
+    if (payload.requireFullAck === true && (!Array.isArray(raw) || items.length !== raw.length)) {
+      return NextResponse.json({ error: "Invalid batch", accepted: 0 }, { status: 400 });
+    }
     if (items.length === 0) {
       return NextResponse.json({ ok: true, accepted: 0 });
     }
     const accepted = await recordClientErrors(meta, items);
     return NextResponse.json({ ok: true, accepted });
-  } catch (err) {
-    console.error("[/api/v1/client-errors]", err);
+  } catch {
+    console.error("[/api/v1/client-errors] Failed to save error reports");
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

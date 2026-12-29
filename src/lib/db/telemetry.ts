@@ -97,11 +97,12 @@ export async function recordClientErrors(
   meta: ClientMeta,
   items: ClientErrorItem[],
 ): Promise<number> {
+  if (!items.length) return 0;
   await ensureTelemetryTables();
   if (process.env.TELEMETRY_BATCH_WRITES_ENABLED === "1") return writeClientErrorBatch(meta, items);
-  let accepted = 0;
-  for (const item of items) {
-    await sql`
+  // 재전송은 요청 단위로 이뤄진다. 기본 경로에서도 먼저 쓴 항목만 남지 않게 한다.
+  const ordered = items.toSorted((a, b) => a.fingerprint.localeCompare(b.fingerprint));
+  await sql.transaction(ordered.map((item) => sql`
       INSERT INTO client_error_groups (
         day, fingerprint, app_version, platform, os_version, device_model,
         message, sample_stack, is_fatal, count
@@ -113,14 +114,11 @@ export async function recordClientErrors(
       ON CONFLICT (day, fingerprint, app_version) DO UPDATE SET
         count = client_error_groups.count + EXCLUDED.count,
         is_fatal = client_error_groups.is_fatal OR EXCLUDED.is_fatal,
-        last_seen_at = NOW()`;
-    accepted += 1;
-  }
-  return accepted;
+        last_seen_at = NOW()`));
+  return items.length;
 }
 
 async function writeClientErrorBatch(meta: ClientMeta, items: ClientErrorItem[]): Promise<number> {
-  if (!items.length) return 0;
   const payload = JSON.stringify(
     items.map((item) => ({
       fingerprint: item.fingerprint,
@@ -139,7 +137,7 @@ async function writeClientErrorBatch(meta: ClientMeta, items: ClientErrorItem[])
     FROM ROWS FROM (
       jsonb_to_recordset(${payload}::jsonb) AS (fingerprint text, message text, stack text, fatal boolean, count bigint)
     ) WITH ORDINALITY AS batch(fingerprint, message, stack, fatal, count, position)
-    GROUP BY fingerprint
+    GROUP BY fingerprint ORDER BY fingerprint
     ON CONFLICT (day, fingerprint, app_version) DO UPDATE SET
       count = client_error_groups.count + EXCLUDED.count,
       is_fatal = client_error_groups.is_fatal OR EXCLUDED.is_fatal,
@@ -153,19 +151,21 @@ export async function recordAnalyticsEvents(
   meta: ClientMeta,
   items: AnalyticsEventItem[],
 ): Promise<number> {
+  if (!items.length) return 0;
   await ensureTelemetryTables();
   if (process.env.TELEMETRY_BATCH_WRITES_ENABLED === "1") return writeAnalyticsBatch(meta, items);
-  await sql`
+  const ordered = items.toSorted((a, b) => a.name.localeCompare(b.name));
+  await sql.transaction([
+    sql`
     INSERT INTO analytics_client_daily (day, client_id, platform, app_version)
     VALUES (CURRENT_DATE, ${meta.clientId}, ${meta.platform}, ${meta.appVersion})
-    ON CONFLICT (day, client_id) DO NOTHING`;
-  for (const item of items) {
-    await sql`
+    ON CONFLICT (day, client_id) DO NOTHING`,
+    ...ordered.map((item) => sql`
       INSERT INTO analytics_event_daily (day, name, app_version, count)
       VALUES (CURRENT_DATE, ${item.name}, ${meta.appVersion}, ${item.count})
       ON CONFLICT (day, name, app_version) DO UPDATE SET
-        count = analytics_event_daily.count + EXCLUDED.count`;
-  }
+        count = analytics_event_daily.count + EXCLUDED.count`),
+  ]);
   return items.length;
 }
 
@@ -179,7 +179,7 @@ async function writeAnalyticsBatch(meta: ClientMeta, items: AnalyticsEventItem[]
     INSERT INTO analytics_event_daily (day, name, app_version, count)
     SELECT CURRENT_DATE, name, ${meta.appVersion}, SUM(count)
     FROM jsonb_to_recordset(${JSON.stringify(items)}::jsonb) AS batch(name text, count bigint)
-    GROUP BY name
+    GROUP BY name ORDER BY name
     ON CONFLICT (day, name, app_version) DO UPDATE SET
       count = analytics_event_daily.count + EXCLUDED.count`;
   return items.length;

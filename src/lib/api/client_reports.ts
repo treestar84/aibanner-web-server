@@ -14,9 +14,14 @@ const CLIENT_ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
 const EVENT_NAME_PATTERN = /^[a-z0-9_]{1,64}$/;
 const FINGERPRINT_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
+// UTF-16을 중간에서 자른 문자열도 PostgreSQL의 JSONB·UTF-8 입력으로 안전하게 변환한다.
+function boundedText(value: string, maxLength: number): string {
+  return value.slice(0, maxLength).replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
+}
+
 function cleanShortText(value: unknown, maxLength: number): string {
   if (typeof value !== "string") return "";
-  return value.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, maxLength);
+  return boundedText(value.replace(/[\u0000-\u001f\u007f]/g, " ").trim(), maxLength);
 }
 
 export interface ClientMeta {
@@ -69,7 +74,7 @@ export function parseErrorItems(value: unknown): ClientErrorItem[] {
       message,
       stack:
         typeof record.stack === "string"
-          ? record.stack.slice(0, MAX_STACK_LENGTH)
+          ? boundedText(record.stack, MAX_STACK_LENGTH).replaceAll("\0", " ")
           : "",
       isFatal: record.isFatal === true,
       count,

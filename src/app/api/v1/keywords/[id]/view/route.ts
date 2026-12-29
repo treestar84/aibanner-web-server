@@ -27,8 +27,8 @@ export async function POST(
       counted: result.counted,
       trackingEnabled: result.trackingEnabled,
     });
-  } catch (err) {
-    console.error("[/api/v1/keywords/:id/view]", err);
+  } catch {
+    console.error("[/api/v1/keywords/:id/view] Failed to record keyword views");
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }
