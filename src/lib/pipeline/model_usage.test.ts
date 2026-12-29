@@ -104,3 +104,34 @@ test("전송 오류와 한도·인증 오류를 구분하되 알 수 없는 429�
   });
   assert.doesNotMatch(logs.join(" "), /hidden-/);
 });
+
+test("공급자 429의 잔액·지출·사용량 소진을 속도 제한과 별도로 집계한다", async t => {
+  const logs: string[] = [];
+  t.mock.method(console, "info", (...args: unknown[]) => logs.push(JSON.stringify(args)));
+  const { modelUsage } = await withModelUsage(async () => {
+    for (const [code, scope] of [
+      ["credit_balance_exhausted", "creditBalance"],
+      ["organization_spend_limit_exceeded", "organizationSpend"],
+      ["project_spend_limit_exceeded", "projectSpend"],
+      ["api_key_spend_limit_exceeded", "keySpend"],
+      ["organization_usage_limit_exceeded", "organizationUsage"],
+    ]) {
+      const error = { status: 429, code, type: "rate_limit_error", message: "private-body" };
+      const result = safeModelError(error);
+      assert.equal(result.reason, "quota");
+      assert.equal(result.quotaScope, scope);
+      await assert.rejects(measureCompletion(Promise.reject(error)), e => e === error);
+    }
+    return {};
+  });
+  assert.equal(modelUsage.failuresByReason.quota, 5);
+  assert.equal(modelUsage.failuresByReason.rate_limit, 0);
+  assert.deepEqual(modelUsage.quotaByScope, {
+    creditBalance: 1, organizationSpend: 1, projectSpend: 1, keySpend: 1, organizationUsage: 1,
+  });
+  assert.equal(safeModelError({ status: 429, code: "slow_down" }).reason, "rate_limit");
+  assert.equal(safeModelError({ status: 429, type: "rate_limit_error" }).reason, "rate_limit");
+  assert.equal(safeModelError({ status: 429, code: "constructor" }).quotaScope, null);
+  assert.equal(safeModelError({ status: 500, code: "credit_balance_exhausted" }).quotaScope, null);
+  assert.doesNotMatch(logs.join(" "), /private-body|_exceeded|rate_limit_error/);
+});

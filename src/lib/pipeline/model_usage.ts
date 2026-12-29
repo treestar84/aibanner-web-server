@@ -7,6 +7,7 @@ function counters() {
     requests: 0, failures: 0, rejected: 0, rateLimited: 0,
     transport: { attempts: 0, retries: 0, replies: 0, http429: 0, noResponse: 0 },
     failuresByReason: { auth: 0, quota: 0, rate_limit: 0, unknown429: 0, transport: 0, other: 0 },
+    quotaByScope: { creditBalance: 0, organizationSpend: 0, projectSpend: 0, keySpend: 0, organizationUsage: 0 },
     queryPlanningPaused: false,
     mini: totals(), luna: totals(), other: totals(),
   };
@@ -22,19 +23,36 @@ type Completion = {
   } | null;
 };
 
+// 원본 코드, 사용자·조직 식별자와 오류 본문은 저장하지 않는다.
+function quotaScopeOf(code: unknown): keyof ReturnType<typeof counters>["quotaByScope"] | null {
+  switch (code) {
+    case "credit_balance_exhausted": return "creditBalance";
+    case "organization_spend_limit_exceeded": return "organizationSpend";
+    case "project_spend_limit_exceeded": return "projectSpend";
+    case "api_key_spend_limit_exceeded": return "keySpend";
+    case "organization_usage_limit_exceeded": return "organizationUsage";
+    default: return null;
+  }
+}
+
 export function safeModelError(error: unknown) {
   const kind = diagnosticFailure(error);
   const fields = error && typeof error === "object" ? error : {};
   const status = Reflect.get(fields, "status");
   const http: number | null = Number.isInteger(status) && status >= 400 && status < 600 ? status : null;
   const codes = [Reflect.get(fields, "code"), Reflect.get(fields, "type")];
-  const quota = codes.some(code => code === "insufficient_quota" || code === "billing_hard_limit_reached");
+  const quotaScope = http === 429 ? quotaScopeOf(codes[0]) : null;
+  const quota = quotaScope !== null ||
+    codes.some(code => code === "insufficient_quota" || code === "billing_hard_limit_reached");
+  const throttled = codes.some(code =>
+    code === "rate_limit_exceeded" || code === "rate_limit_error" || code === "slow_down");
   const reason: keyof ReturnType<typeof counters>["failuresByReason"] =
     http === 401 || http === 403 ? "auth"
     : http === 402 || (http === 429 && quota) ? "quota"
-    : http === 429 ? (codes.includes("rate_limit_exceeded") ? "rate_limit" : "unknown429")
+    : http === 429 ? (throttled ? "rate_limit" : "unknown429")
     : kind === "network_error" || kind === "timeout" ? "transport" : "other";
-  return { kind, http, reason };
+  const outcome = reason === "quota" ? "quota" : reason === "unknown429" ? "http_error" : kind;
+  return { kind: outcome, http, reason, quotaScope };
 }
 
 // 선택 기능에만 적용한다. 다른 회차의 모델 호출이나 필수 요약은 차단하지 않는다.
@@ -75,7 +93,8 @@ export async function measureCompletion<T extends Completion>(pending: PromiseLi
     result = await pending;
   } catch (error) {
     usage.failures++;
-    const { http, reason } = safeModelError(error);
+    const { http, reason, quotaScope } = safeModelError(error);
+    if (quotaScope) usage.quotaByScope[quotaScope]++;
     usage.failuresByReason[reason]++;
     // 기존 rateLimited는 상태 코드 429의 합계로 유지한다.
     if (http === 429) usage.rateLimited++;
