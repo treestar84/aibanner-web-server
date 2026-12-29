@@ -1,3 +1,4 @@
+import { withModelUsage } from "./model_usage";
 import { mapWithConcurrency } from "./concurrency";
 import { collectRssItems } from "./rss";
 import { collectHnItems } from "./hn_source";
@@ -274,7 +275,7 @@ async function resolveRuntimeProfile(mode: PipelineMode): Promise<PipelineRuntim
       internal: dbWeights.w_internal,
     };
   } catch (err) {
-    console.warn(`[snapshot] Failed to load ranking weights from DB, using defaults: ${(err as Error).message}`);
+    console.warn("[snapshot] ranking weights unavailable, using defaults", describeError(err));
   }
 
   const scoring: ScoringProfile = {
@@ -1247,7 +1248,7 @@ async function runSnapshotPipelineInternal(
       // getSearchInterest는 내부에서 모든 실패를 삼키도록 만들었지만, 파이프라인
       // 전체가 외부 API에 인질로 잡히는 일이 없도록 호출부에서도 방어한다.
       // 빈 맵 → 모든 델타 0 → 기존 랭킹 그대로.
-      console.warn("[snapshot] search interest lookup failed", error);
+      console.warn("[snapshot] search interest lookup failed", describeError(error));
     }
   }
   const searchInterestDeltaByKeywordId = new Map<string, number>();
@@ -1456,5 +1457,5 @@ async function runSnapshotPipelineInternal(
 }
 
 export async function runSnapshotPipeline(options: RunSnapshotPipelineOptions = {}) {
-  return withPipelineDiagnostics(() => runSnapshotPipelineInternal(options));
+  return withModelUsage(() => withPipelineDiagnostics(() => runSnapshotPipelineInternal(options)));
 }

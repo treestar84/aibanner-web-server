@@ -1,3 +1,4 @@
+import { measureCompletion, safeModelError } from "./model_usage";
 import OpenAI from "openai";
 
 function parseTranslatedLines(raw: string): string[] {
@@ -38,12 +39,12 @@ Titles:
 ${titles.map((t, i) => `${i + 1}. ${t}`).join("\n")}`;
 
   try {
-    const response = await client.chat.completions.create({
+    const response = await measureCompletion(client.chat.completions.create({
       model: process.env.OPENAI_MODEL ?? "gpt-4o-mini",
       messages: [{ role: "user", content: prompt }],
       max_tokens: titles.length * 80,
       temperature: 0.1,
-    });
+    }));
 
     const raw = response.choices[0]?.message?.content ?? "";
     const lines = parseTranslatedLines(raw);
@@ -53,7 +54,7 @@ ${titles.map((t, i) => `${i + 1}. ${t}`).join("\n")}`;
     // 개수가 어긋나도 가능한 범위는 번역값 사용, 나머지는 원문 유지
     return titles.map((title, index) => lines[index] ?? title);
   } catch (err) {
-    console.warn(`[summarize] batchTranslateTitles failed:`, err);
+    console.warn(`[summarize] batchTranslateTitles failed:`, safeModelError(err));
     return titles;
   }
 }
@@ -91,12 +92,12 @@ ${keywords.map((k, i) => `${i + 1}. ${k}`).join("\n")}
 Respond with ONLY a JSON array, same order. Example: ["keep","natural","translate"]`;
 
   try {
-    const res = await client.chat.completions.create({
+    const res = await measureCompletion(client.chat.completions.create({
       model: process.env.OPENAI_MODEL ?? "gpt-4o-mini",
       messages: [{ role: "user", content: prompt }],
       max_tokens: keywords.length * 15,
       temperature: 0,
-    });
+    }));
 
     const raw = (res.choices[0]?.message?.content ?? "").trim();
     const parsed = JSON.parse(raw);
@@ -136,18 +137,18 @@ Keywords:
 ${keywords.map((k, i) => `${i + 1}. ${k}`).join("\n")}`;
 
   try {
-    const response = await client.chat.completions.create({
+    const response = await measureCompletion(client.chat.completions.create({
       model: process.env.OPENAI_MODEL ?? "gpt-4o-mini",
       messages: [{ role: "user", content: prompt }],
       max_tokens: keywords.length * 30,
       temperature: 0,
-    });
+    }));
 
     const raw = response.choices[0]?.message?.content ?? "";
     const lines = parseTranslatedLines(raw);
     return keywords.map((kw, i) => lines[i] ?? kw);
   } catch (err) {
-    console.warn(`[summarize] naturalizeKeywordKo failed:`, err);
+    console.warn(`[summarize] naturalizeKeywordKo failed:`, safeModelError(err));
     return keywords;
   }
 }

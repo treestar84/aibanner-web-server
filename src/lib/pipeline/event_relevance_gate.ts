@@ -1,3 +1,4 @@
+import { measureCompletion, safeModelError } from "./model_usage";
 import OpenAI from "openai";
 
 import { parsePositiveIntEnv } from "./tavily_client_pool";
@@ -58,7 +59,7 @@ export async function filterByEventRelevance(
   const diagnosticStarted = Date.now();
 
   try {
-    const response = await client.chat.completions.create({
+    const response = await measureCompletion(client.chat.completions.create({
       model: process.env.OPENAI_MODEL ?? "gpt-4o-mini",
       messages: [
         {
@@ -83,7 +84,7 @@ Output STRICT JSON mapping index → score, e.g. {"0": 8, "1": 2}. Include ALL i
         },
       ],
       temperature: 0,
-    });
+    }));
 
     const content = response.choices[0]?.message?.content ?? "{}";
     const jsonMatch = content.match(/\{[\s\S]*\}/);
@@ -109,7 +110,7 @@ Output STRICT JSON mapping index → score, e.g. {"0": 8, "1": 2}. Include ALL i
     return selected;
   } catch (err) {
     recordDiagnostic("event_relevance", diagnosticFailure(err), { inputCount: candidates.length, outputCount: candidates.length, durationMs: Date.now() - diagnosticStarted });
-    console.warn("[sources] Event relevance gate failed, skipping:", (err as Error).message);
+    console.warn("[sources] Event relevance gate failed, skipping:", safeModelError(err));
     return candidates;
   }
 }

@@ -162,6 +162,7 @@ async function runSnapshotCron(run: RunSlot, runRetention: boolean, publish: boo
       scheduledUtc: run.scheduled?.toISOString() ?? null,
       sourceHealth: result.sourceHealth,
       searchHealth: result.searchHealth,
+      modelUsage: result.modelUsage,
       reusedCount: result.reusedCount,
       newCount: result.keywordCount - result.reusedCount,
       retentionExecuted: runRetention,

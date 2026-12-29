@@ -1,3 +1,4 @@
+import { measureCompletion, safeModelError } from "./model_usage";
 import OpenAI from "openai";
 
 import type { EventContextArticle } from "./event_context";
@@ -74,7 +75,7 @@ export async function buildSearchQueryPlanViaLlm(
   const client = new OpenAI();
 
   try {
-    const response = await client.chat.completions.create({
+    const response = await measureCompletion(client.chat.completions.create({
       model: process.env.OPENAI_MODEL ?? "gpt-4o-mini",
       messages: [
         { role: "system", content: SEARCH_QUERY_PLAN_PROMPT },
@@ -87,14 +88,14 @@ export async function buildSearchQueryPlanViaLlm(
         },
       ],
       temperature: 0,
-    });
+    }));
 
     const content = response.choices[0]?.message?.content ?? "";
     return parseSearchQueryPlan(content, keyword);
   } catch (err) {
     console.warn(
       "[sources] Search query plan generation failed, skipping:",
-      (err as Error).message
+      safeModelError(err)
     );
     return null;
   }

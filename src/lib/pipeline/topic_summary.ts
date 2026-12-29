@@ -1,3 +1,4 @@
+import { measureCompletion, safeModelError } from "./model_usage";
 import OpenAI from "openai";
 import { recordDiagnostic, diagnosticFailure } from "./diagnostics";
 
@@ -217,13 +218,13 @@ export async function writeTopicSummary(input: TopicSummaryInput): Promise<Topic
   ];
 
   const request = async (): Promise<{ summary: TopicSummary; content: string }> => {
-    const response = await client.chat.completions.create({
+    const response = await measureCompletion(client.chat.completions.create({
       model: process.env.OPENAI_SUMMARY_MODEL ?? DEFAULT_SUMMARY_MODEL,
       messages,
       response_format: RESPONSE_SCHEMA,
       reasoning_effort: "low",
       max_completion_tokens: MAX_OUTPUT_TOKENS,
-    });
+    }));
     const content = response.choices[0]?.message?.content ?? "";
     return { summary: parseSummary(content), content };
   };
@@ -262,7 +263,7 @@ export async function writeTopicSummary(input: TopicSummaryInput): Promise<Topic
     return summary;
   } catch (error) {
     recordDiagnostic("summary", diagnosticFailure(error), { durationMs: Date.now() - startedAt });
-    console.warn(`[summary] failed for "${input.keyword}": ${(error as Error).message}`);
+    console.warn("[summary] provider request failed", safeModelError(error));
     return null;
   }
 }

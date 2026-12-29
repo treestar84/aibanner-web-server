@@ -126,3 +126,18 @@ test("동일 회차 건너뛰기는 한 번만 처리하고 임의 성공 응답
   assert.equal(exercise("private-body", 409).attempts, 1);
   assert.match(workflow, /x-github-run-id/);
 });
+
+
+test("모델 사용량과 검색 횟수는 집계만 남기고 불완전한 사용량을 경고한다", () => {
+  const observed = exercise({
+    ...complete,
+    searchHealth: { eligibility: ["empty", "ready"], tavily: [{ ordinal: 2, attempts: 18,
+      successes: 18, apiKey: "private-body" }], exaReserved: 0 },
+    modelUsage: { requests: 3, failures: 1, luna: { input: 20, cached: 10, output: 5,
+      missingUsage: 1, prompt: "private-body" }, error: "private-body" },
+  });
+  assert.equal(observed.status, 0, observed.log);
+  assert.match(observed.log, /"attempts": 18/);
+  assert.match(observed.log, /"cached": 10/);
+  assert.match(observed.log, /::warning::Model request failure/);
+});

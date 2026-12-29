@@ -1,3 +1,4 @@
+import { measureCompletion, safeModelError } from "./model_usage";
 import type { RssItem } from "./rss";
 import OpenAI from "openai";
 import { isExcludedKeyword } from "./keyword_exclusions";
@@ -456,14 +457,14 @@ async function extractKeywordsViaLLM(
   for (const batch of batches) {
     const userContent = formatBatchForLLM(batch);
     try {
-      const response = await client.chat.completions.create({
+      const response = await measureCompletion(client.chat.completions.create({
         model: process.env.OPENAI_MODEL ?? "gpt-4o-mini",
         messages: [
           { role: "system", content: EXTRACTION_PROMPT },
           { role: "user", content: userContent },
         ],
         temperature: 0,
-      });
+      }));
 
       const content = response.choices[0]?.message?.content ?? "[]";
       const jsonMatch = content.match(/\[[\s\S]*\]/);
@@ -484,7 +485,7 @@ async function extractKeywordsViaLLM(
         }
       }
     } catch (err) {
-      console.warn("[keywords] LLM extraction failed for batch:", err);
+      console.warn("[keywords] LLM extraction failed for batch:", safeModelError(err));
     }
   }
 
@@ -885,14 +886,14 @@ async function semanticMergeKeywords(
   const client = new OpenAI();
 
   try {
-    const response = await client.chat.completions.create({
+    const response = await measureCompletion(client.chat.completions.create({
       model: process.env.OPENAI_MODEL ?? "gpt-4o-mini",
       messages: [
         { role: "system", content: SEMANTIC_MERGE_PROMPT },
         { role: "user", content: JSON.stringify(keywordTexts) },
       ],
       temperature: 0,
-    });
+    }));
 
     const content = response.choices[0]?.message?.content ?? "[]";
     const jsonMatch = content.match(/\[[\s\S]*\]/);
@@ -989,7 +990,7 @@ async function semanticMergeKeywords(
 
     return { keywords: outputKeywords, candidateMap: newCandidateMap };
   } catch (err) {
-    console.warn("[keywords] Semantic merge LLM call failed, skipping:", (err as Error).message);
+    console.warn("[keywords] Semantic merge LLM call failed, skipping:", safeModelError(err));
     return { keywords, candidateMap };
   }
 }

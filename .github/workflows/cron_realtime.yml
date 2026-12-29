@@ -98,8 +98,13 @@ jobs:
             echo "::error::Invalid snapshot response or no detailed keywords"
             exit 1
           fi
-          report="$(jq -c '{
+          report="$(jq -c '
+            def counts: {responses, input, cached, output, missingUsage};
+            {
             snapshotId, keywordCount, reusedCount, totalCount, candidateCount, incompleteDetails, durationMs, missedSlots, triggerLagSec, slotUtc, scheduledUtc,
+            modelUsage: (.modelUsage | if type == "object" then
+              {requests, failures, rejected, rateLimited, mini:(.mini | counts),
+               luna:(.luna | counts), other:(.other | counts)} else null end),
             searchHealth: (.searchHealth | if type == "object" then
               {eligibility, tavily: [.tavily[]? | {ordinal, attempts, successes, stopped}], exaReserved, exaDenied} else null end),
             sourceHealth: [.sourceHealth[]? | {key, status, count, partCount, problemCount}],
@@ -124,6 +129,10 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
           if [ "${GITHUB_EVENT_NAME:-}" = "schedule" ] && [ "${GITHUB_RUN_ATTEMPT:-1}" = 1 ] && [ "${runner_lag:-0}" -lt 900 ] && jq -e '(.triggerLagSec // 0) >= 900' <<<"${report}" >/dev/null; then
             echo "::warning::Snapshot request arrived 15+ minutes after the latest scheduled slot"
+          fi
+          if jq -e '(.modelUsage.failures // 0) > 0 or
+            any((.modelUsage.mini, .modelUsage.luna, .modelUsage.other); (.missingUsage // 0) > 0)' <<<"${report}" >/dev/null; then
+            echo "::warning::Model request failure or incomplete token counts"
           fi
           if jq -e '(.missedSlots // 0) > 0' <<<"${report}" >/dev/null; then
             echo "::warning::Scheduled publication gaps detected"

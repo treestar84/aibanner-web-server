@@ -1,3 +1,4 @@
+import { measureCompletion, safeModelError } from "./model_usage";
 import OpenAI from "openai";
 
 import type { NormalizedKeyword } from "./keywords";
@@ -126,14 +127,14 @@ export async function filterByAudienceRelevance(
   const client = new OpenAI();
 
   try {
-    const response = await client.chat.completions.create({
+    const response = await measureCompletion(client.chat.completions.create({
       model: process.env.OPENAI_MODEL ?? "gpt-4o-mini",
       messages: [
         { role: "system", content: AUDIENCE_RELEVANCE_PROMPT },
         { role: "user", content: JSON.stringify(keywordContexts) },
       ],
       temperature: 0,
-    });
+    }));
 
     const content = response.choices[0]?.message?.content ?? "{}";
     const jsonMatch = content.match(/\{[\s\S]*\}/);
@@ -146,7 +147,7 @@ export async function filterByAudienceRelevance(
     logAudienceSelection(keywords, selected, scores);
     return selected;
   } catch (err) {
-    console.warn("[keywords] Audience relevance check failed, skipping:", (err as Error).message);
+    console.warn("[keywords] Audience relevance check failed, skipping:", safeModelError(err));
     return keywords;
   }
 }
