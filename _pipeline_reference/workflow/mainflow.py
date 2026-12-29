@@ -130,22 +130,10 @@ def execute(rss_resource="workflow/resources"):
     articles = find_favorite_article(origin_article_list)
 
     # Generate Daily Report (existing functionality)
-    md_path, blog_content = blog.make_daily_markdown_with(articles, origin_article_list)
+    blog.make_daily_markdown_with(articles, origin_article_list)
 
     # Save metrics to JSON file
     save_metrics()
-
-    # Send Kakao Talk notification (if enabled)
-    if os.environ.get("KAKAO_NOTIFICATION_ENABLED") == "true" and md_path:
-        try:
-            from workflow.notification import send_daily_notification
-            send_daily_notification(md_path, articles)
-            logger.info("✅ Kakao notification sent successfully")
-        except Exception as e:
-            logger.error(f"❌ Kakao notification failed: {e}")
-            # Don't fail entire pipeline
-
-    # GENEXIS MD generation - DISABLED (individual article files not needed)
 
 
 def parse_daily_rss_article(rss_resource, cache_file=None):
