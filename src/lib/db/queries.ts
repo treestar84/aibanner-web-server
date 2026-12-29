@@ -888,37 +888,29 @@ export async function getSourceIngestionStates(): Promise<
   `) as SourceIngestionState[];
 }
 
-export async function upsertSourceIngestionState(state: {
-  source_key: string;
-  last_success_at_utc: string;
-  last_published_at_utc: string | null;
-  last_item_count: number;
-  last_window_hours: number;
-}): Promise<void> {
-  await sql`
+export type SourceCheckpoint = Omit<SourceIngestionState, "updated_at">;
+
+function writeSourceCheckpoints(states: readonly SourceCheckpoint[]) {
+  return sql`
     INSERT INTO source_ingestion_state (
-      source_key,
-      last_success_at_utc,
-      last_published_at_utc,
-      last_item_count,
-      last_window_hours,
-      updated_at
+      source_key, last_success_at_utc, last_published_at_utc, last_item_count, last_window_hours
     )
-    VALUES (
-      ${state.source_key},
-      ${state.last_success_at_utc},
-      ${state.last_published_at_utc},
-      ${state.last_item_count},
-      ${state.last_window_hours},
-      NOW()
-    )
-    ON CONFLICT (source_key) DO UPDATE
-    SET last_success_at_utc = EXCLUDED.last_success_at_utc,
-        last_published_at_utc = EXCLUDED.last_published_at_utc,
-        last_item_count = EXCLUDED.last_item_count,
-        last_window_hours = EXCLUDED.last_window_hours,
-        updated_at = NOW()
+    SELECT source_key, last_success_at_utc, last_published_at_utc, last_item_count, last_window_hours
+    FROM jsonb_populate_recordset(NULL::source_ingestion_state, ${JSON.stringify(states)}::jsonb)
+    ORDER BY source_key
+    ON CONFLICT (source_key) DO UPDATE SET
+      last_success_at_utc = EXCLUDED.last_success_at_utc,
+      last_published_at_utc = EXCLUDED.last_published_at_utc,
+      last_item_count = EXCLUDED.last_item_count,
+      last_window_hours = EXCLUDED.last_window_hours,
+      updated_at = NOW()
+    WHERE source_ingestion_state.last_success_at_utc IS NULL
+       OR source_ingestion_state.last_success_at_utc <= EXCLUDED.last_success_at_utc
   `;
+}
+
+export async function upsertSourceIngestionState(state: SourceCheckpoint): Promise<void> {
+  await writeSourceCheckpoints([state]);
 }
 
 /** 최근 회차에서 요약이 있는 소식. 같은 소식의 요약과 출처를 다시 쓸 때 찾아본다. */
@@ -948,45 +940,105 @@ export async function assertSnapshotPublicationSchema(): Promise<void> {
   await sql`SELECT publication_status FROM snapshots LIMIT 0`;
 }
 
-export async function insertSnapshot(
-  snapshot: Omit<Snapshot, "created_at">,
-): Promise<void> {
-  if (snapshotPublicationEnabled()) {
-    const inserted = await sql`
-      INSERT INTO snapshots (snapshot_id, pipeline_mode, updated_at_utc, next_update_at_utc, publication_status)
-      VALUES (${snapshot.snapshot_id}, ${snapshot.pipeline_mode}, ${snapshot.updated_at_utc}, ${snapshot.next_update_at_utc}, 'building')
-      ON CONFLICT (snapshot_id) DO NOTHING
-      RETURNING snapshot_id
-    `;
-    if (!inserted.length) throw new Error("Snapshot ID already exists");
-    return;
-  }
-  await sql`
-    INSERT INTO snapshots (snapshot_id, pipeline_mode, updated_at_utc, next_update_at_utc)
-    VALUES (
-      ${snapshot.snapshot_id},
-      ${snapshot.pipeline_mode},
-      ${snapshot.updated_at_utc},
-      ${snapshot.next_update_at_utc}
-    )
-    ON CONFLICT (snapshot_id) DO NOTHING
-  `;
+/** 수집·번역이 끝난 한 항목. 스냅샷 ID와 출처의 소유자는 저장할 때 한 곳에서 부여한다. */
+export interface SnapshotEntry {
+  keyword: Omit<Keyword, "snapshot_id" | "created_at">;
+  sources: Omit<Source, "id" | "snapshot_id" | "keyword_id" | "created_at">[];
+  aliases: readonly string[];
 }
 
-export async function deleteSnapshotIfEmpty(
-  snapshotId: string,
-): Promise<boolean> {
-  const rows = (await sql`
-    DELETE FROM snapshots s
-    WHERE s.snapshot_id = ${snapshotId}
-      AND NOT EXISTS (
-        SELECT 1 FROM keywords k
-        WHERE k.snapshot_id = s.snapshot_id
-      )
-    RETURNING s.snapshot_id
-  `) as { snapshot_id: string }[];
+function aliasesForEntry({ keyword, aliases }: SnapshotEntry) {
+  const names = [...new Set(aliases.flatMap((alias) => buildAliasLookupKeys(alias)))].slice(0, 60);
+  return names.map((alias) => ({
+    canonical_keyword_id: keyword.keyword_id,
+    alias,
+    lang: detectAliasLang(alias),
+  }));
+}
 
-  return rows.length > 0;
+/**
+ * 외부 호출이 모두 끝난 뒤에만 트랜잭션을 연다. 기존 스키마에서도 목록·상세·출처와
+ * 수집 시각을 한 번에 공개한다. 같은 분의 다른 실행은 기존 회차에 행을 섞지 못한다.
+ */
+export async function persistSnapshot(
+  snapshot: Omit<Snapshot, "created_at">,
+  entries: readonly SnapshotEntry[],
+  checkpoints: readonly SourceCheckpoint[],
+  candidates: readonly Omit<SnapshotCandidate, "snapshot_id">[],
+): Promise<void> {
+  const snapshotId = snapshot.snapshot_id;
+  const expectedCount = entries.length;
+  const keywords = entries.map(({ keyword }) => keyword);
+  if (!expectedCount || new Set(keywords.map((k) => k.keyword_id)).size !== expectedCount ||
+      keywords.some((k, index) => !k.keyword_id.trim() || k.rank !== index + 1)) {
+    throw new Error("Invalid snapshot ranks or keyword IDs");
+  }
+
+  const ids = new Set(candidates.map(c => c.keyword_normalized));
+  if (candidates.length !== expectedCount || ids.size !== expectedCount ||
+      keywords.some(k => !ids.has(k.keyword_id))) throw new Error("Snapshot candidate IDs do not match");
+  const sources = entries.flatMap(({ keyword, sources }) => {
+    if (keyword.top_source_url && !sources.some((source) => source.url === keyword.top_source_url)) {
+      throw new Error("Snapshot primary article missing from sources");
+    }
+    const unique = new Map(sources.map((source) => [`${source.type}:${source.url}`, source]));
+    return [...unique.values()].map((source) => ({
+      ...source,
+      keyword_id: keyword.keyword_id,
+      published_at_utc: knownPublicationTime(source.published_at_utc),
+    }));
+  });
+  const guarded = snapshotPublicationEnabled();
+  const queries = [
+    guarded
+      ? sql`INSERT INTO snapshots (snapshot_id, pipeline_mode, updated_at_utc, next_update_at_utc, publication_status)
+          VALUES (${snapshotId}, ${snapshot.pipeline_mode}, ${snapshot.updated_at_utc}, ${snapshot.next_update_at_utc}, 'building')`
+      : sql`INSERT INTO snapshots (snapshot_id, pipeline_mode, updated_at_utc, next_update_at_utc)
+          VALUES (${snapshotId}, ${snapshot.pipeline_mode}, ${snapshot.updated_at_utc}, ${snapshot.next_update_at_utc})`,
+    sql`
+      INSERT INTO keywords (
+        snapshot_id, keyword_id, keyword, keyword_ko, keyword_en, rank, delta_rank, is_new,
+        score, score_recency, score_frequency, score_authority, score_velocity, score_engagement, score_internal,
+        summary_short, summary_short_en, bullets_ko, bullets_en, primary_type, group_key,
+        top_source_title, top_source_title_ko, top_source_title_en, top_source_url, top_source_domain, top_source_image_url
+      )
+      SELECT ${snapshotId}, keyword_id, keyword, keyword_ko, keyword_en, rank, delta_rank, is_new,
+        score, score_recency, score_frequency, score_authority, score_velocity, score_engagement, score_internal,
+        summary_short, summary_short_en, bullets_ko, bullets_en, primary_type, group_key,
+        top_source_title, top_source_title_ko, top_source_title_en, top_source_url, top_source_domain, top_source_image_url
+      FROM jsonb_populate_recordset(NULL::keywords, ${JSON.stringify(keywords)}::jsonb)
+    `,
+    sql`
+      INSERT INTO sources (snapshot_id, keyword_id, type, title, url, domain, published_at_utc,
+                           snippet, image_url, title_ko, title_en, provider)
+      SELECT ${snapshotId}, keyword_id, type, title, url, domain, published_at_utc,
+             snippet, image_url, title_ko, title_en, provider
+      FROM jsonb_populate_recordset(NULL::sources, ${JSON.stringify(sources)}::jsonb)
+    `,
+    sql`
+      INSERT INTO keyword_aliases (canonical_keyword_id, alias, lang)
+      SELECT canonical_keyword_id, alias, lang
+      FROM jsonb_populate_recordset(NULL::keyword_aliases, ${JSON.stringify(entries.flatMap(aliasesForEntry))}::jsonb)
+      ORDER BY canonical_keyword_id, alias
+      ON CONFLICT (canonical_keyword_id, alias) DO NOTHING
+    `,
+    writeSnapshotCandidates(snapshotId, candidates),
+    writeSourceCheckpoints(checkpoints),
+  ];
+  // 동시에 끝난 회차에 공통 체크포인트가 없더라도 일별 재계산은 순서대로 한다.
+  // 잠금과 집계를 별도 문장으로 실행해야 대기 중 커밋된 회차도 다음 SELECT에서 보인다.
+  // 트랜잭션 종료 시 자동 해제되며 목록을 읽는 요청은 잠그지 않는다.
+  queries.push(sql`SELECT pg_advisory_xact_lock('keyword_daily_stats'::regclass::int, 0)`);
+  if (guarded) {
+    queries.push(sql`UPDATE snapshots SET publication_status='completed'
+      WHERE snapshot_id=${snapshotId} AND (SELECT COUNT(*) FROM keywords WHERE snapshot_id=${snapshotId}) = ${expectedCount}
+      RETURNING snapshot_id`);
+  }
+  // 기본 그래프를 조회하지 못할 때 쓰는 일별 자료도 같은 시점에 공개한다.
+  // 자정 직전에 시작해 다음 날 끝난 회차를 위해 DB의 생성일을 기준으로 삼는다.
+  queries.push(writeKeywordDailyStats(0));
+  const results = await sql.transaction(queries, { isolationLevel: "ReadCommitted" });
+  if (guarded && results.at(-2)?.length !== 1) throw new Error("Snapshot completion count mismatch");
 }
 
 // ─── Keyword queries ──────────────────────────────────────────────────────────
@@ -1116,79 +1168,9 @@ export async function getKeywordInLatestSnapshot(keywordId: string) {
   return getPublicKeywordForPage(keywordId, null);
 }
 
-export async function insertKeyword(
-  keyword: Omit<Keyword, "created_at">,
-): Promise<void> {
-  await sql`
-    INSERT INTO keywords (
-      snapshot_id, keyword_id, keyword, keyword_ko, keyword_en, rank, delta_rank, is_new,
-      score, score_recency, score_frequency, score_authority, score_velocity, score_engagement, score_internal,
-      summary_short, summary_short_en, bullets_ko, bullets_en, primary_type,
-      top_source_title, top_source_title_ko, top_source_title_en,
-      top_source_url, top_source_domain, top_source_image_url
-    ) VALUES (
-      ${keyword.snapshot_id}, ${keyword.keyword_id}, ${keyword.keyword},
-      ${keyword.keyword_ko}, ${keyword.keyword_en},
-      ${keyword.rank}, ${keyword.delta_rank}, ${keyword.is_new},
-      ${keyword.score}, ${keyword.score_recency}, ${keyword.score_frequency},
-      ${keyword.score_authority}, ${keyword.score_velocity}, ${keyword.score_engagement}, ${keyword.score_internal},
-      ${keyword.summary_short}, ${keyword.summary_short_en},
-      ${keyword.bullets_ko}, ${keyword.bullets_en}, ${keyword.primary_type},
-      ${keyword.top_source_title}, ${keyword.top_source_title_ko}, ${keyword.top_source_title_en},
-      ${keyword.top_source_url},
-      ${keyword.top_source_domain}, ${keyword.top_source_image_url}
-    )
-    ON CONFLICT (snapshot_id, keyword_id) DO NOTHING
-  `;
-}
-
-export async function setKeywordGroup(
-  snapshotId: string,
-  keywordIds: string[],
-  groupKey: string,
-): Promise<void> {
-  if (keywordIds.length === 0) return;
-  await sql`
-    UPDATE keywords SET group_key = ${groupKey}
-    WHERE snapshot_id = ${snapshotId} AND keyword_id = ANY(${keywordIds})
-  `;
-}
-
 function detectAliasLang(alias: string): "ko" | "en" {
   if (/[\uAC00-\uD7AF\u3130-\u318F\u1100-\u11FF]/.test(alias)) return "ko";
   return "en";
-}
-
-export async function upsertKeywordAliases(
-  canonicalKeywordId: string,
-  aliases: string[],
-): Promise<void> {
-  const normalizedCanonicalId = canonicalKeywordId.trim();
-  if (!normalizedCanonicalId) return;
-
-  const dedupedAliases = [
-    ...new Set(aliases.flatMap((alias) => buildAliasLookupKeys(alias))),
-  ].slice(0, 60);
-  if (dedupedAliases.length === 0) return;
-
-  await Promise.all(
-    dedupedAliases.map(
-      (alias) =>
-        sql`
-        INSERT INTO keyword_aliases (
-          canonical_keyword_id,
-          alias,
-          lang
-        )
-        VALUES (
-          ${normalizedCanonicalId},
-          ${alias},
-          ${detectAliasLang(alias)}
-        )
-        ON CONFLICT (canonical_keyword_id, alias) DO NOTHING
-      `,
-    ),
-  );
 }
 
 /** 최근 회차에 쓰인 이름과 이름표. 오늘 키워드를 지난 회차의 같은 소식과 잇는 데 쓴다. */
@@ -1260,36 +1242,8 @@ export async function getSourcesByKeyword(
   return rows.map(normalizeStoredSourceDate);
 }
 
-export async function insertSource(
-  source: Omit<Source, "id" | "created_at">,
-): Promise<void> {
-  await sql`
-    INSERT INTO sources (snapshot_id, keyword_id, type, title, url, domain, published_at_utc, snippet, image_url, title_ko, title_en, provider)
-    VALUES (
-      ${source.snapshot_id}, ${source.keyword_id}, ${source.type},
-      ${source.title}, ${source.url}, ${source.domain},
-      ${knownPublicationTime(source.published_at_utc)}, ${source.snippet}, ${source.image_url},
-      ${source.title_ko ?? null}, ${source.title_en ?? null}, ${source.provider ?? null}
-    )
-    ON CONFLICT (snapshot_id, keyword_id, type, url)
-    DO UPDATE SET
-      title = EXCLUDED.title,
-      domain = EXCLUDED.domain,
-      published_at_utc = EXCLUDED.published_at_utc,
-      snippet = EXCLUDED.snippet,
-      image_url = EXCLUDED.image_url,
-      title_ko = EXCLUDED.title_ko,
-      title_en = EXCLUDED.title_en,
-      provider = EXCLUDED.provider
-  `;
-}
-
-// ─── Retention / archival queries ─────────────────────────────────────────────
-
-export async function upsertKeywordDailyStats(
-  aggregateDays: number,
-): Promise<number> {
-  const rows = (await sql`
+function writeKeywordDailyStats(aggregateDays: number) {
+  return sql`
     WITH daily AS (
       SELECT
         (s.created_at AT TIME ZONE 'UTC')::date AS stat_date,
@@ -1317,7 +1271,9 @@ export async function upsertKeywordDailyStats(
         MAX(s.updated_at_utc) AS last_seen_at_utc
       FROM keywords k
       JOIN snapshots s ON s.snapshot_id = k.snapshot_id
-      WHERE s.created_at >= NOW() - (${aggregateDays} * INTERVAL '1 day')
+      WHERE s.created_at >= (DATE_TRUNC('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+                              - (${aggregateDays} * INTERVAL '1 day')
+        AND COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed'
       GROUP BY 1, 2
     )
     INSERT INTO keyword_daily_stats (
@@ -1330,6 +1286,7 @@ export async function upsertKeywordDailyStats(
       snapshot_count, appearance_count, best_rank, avg_rank, avg_score,
       last_seen_at_utc, NOW()
     FROM daily
+    ORDER BY stat_date, keyword_id
     ON CONFLICT (stat_date, keyword_id) DO UPDATE
     SET keyword_ko = EXCLUDED.keyword_ko,
         keyword_en = EXCLUDED.keyword_en,
@@ -1341,9 +1298,14 @@ export async function upsertKeywordDailyStats(
         avg_score = EXCLUDED.avg_score,
         last_seen_at_utc = EXCLUDED.last_seen_at_utc,
         updated_at = NOW()
+    -- 보관 기간 경계에서 일부 원본이 이미 삭제된 날은 완전한 기존 집계를 보존한다.
+    WHERE keyword_daily_stats.snapshot_count <= EXCLUDED.snapshot_count
     RETURNING stat_date
-  `) as { stat_date: string }[];
+  `;
+}
 
+export async function upsertKeywordDailyStats(aggregateDays: number): Promise<number> {
+  const rows = await writeKeywordDailyStats(aggregateDays);
   return rows.length;
 }
 
@@ -1702,37 +1664,64 @@ export interface SnapshotCandidate {
   internal_reason: string | null;
 }
 
-export async function insertSnapshotCandidates(
+/** 부모와 같은 트랜잭션에서 후속 문장으로 실행한다. 단 하나의 후보라도 실패하면 공개하지 않는다. */
+function writeSnapshotCandidates(
   snapshotId: string,
-  candidates: Omit<SnapshotCandidate, "snapshot_id">[],
-): Promise<void> {
-  if (candidates.length === 0) return;
+  candidates: readonly Omit<SnapshotCandidate, "snapshot_id">[],
+) {
+  return sql`
+    INSERT INTO snapshot_candidates (
+      snapshot_id, keyword, keyword_normalized,
+      score_recency, score_frequency, score_authority, score_velocity, score_engagement, score_internal,
+      total_score, source_count, top_source_title, top_source_domain, is_manual,
+      policy_delta, stability_delta, manual_delta, family_key, family_label, family_source,
+      keyword_kind, version_kind, internal_reason
+    )
+    SELECT ${snapshotId}, keyword, keyword_normalized,
+      score_recency, score_frequency, score_authority, score_velocity, score_engagement, score_internal,
+      total_score, source_count, top_source_title, top_source_domain, is_manual,
+      policy_delta, stability_delta, manual_delta, family_key, family_label, family_source,
+      keyword_kind, version_kind, internal_reason
+    FROM jsonb_populate_recordset(NULL::snapshot_candidates, ${JSON.stringify(candidates)}::jsonb)
+  `;
+}
 
-  await Promise.all(
-    candidates.map(
-      (c) =>
-        sql`
-        INSERT INTO snapshot_candidates (
-          snapshot_id, keyword, keyword_normalized,
-          score_recency, score_frequency, score_authority, score_velocity, score_engagement, score_internal,
-          total_score, source_count, top_source_title, top_source_domain, is_manual,
-          policy_delta, stability_delta, manual_delta,
-          family_key, family_label, family_source,
-          keyword_kind, version_kind, internal_reason
-        ) VALUES (
-          ${snapshotId}, ${c.keyword}, ${c.keyword_normalized},
-          ${c.score_recency}, ${c.score_frequency}, ${c.score_authority},
-          ${c.score_velocity}, ${c.score_engagement}, ${c.score_internal},
-          ${c.total_score}, ${c.source_count},
-          ${c.top_source_title}, ${c.top_source_domain}, ${c.is_manual},
-          ${c.policy_delta}, ${c.stability_delta}, ${c.manual_delta},
-          ${c.family_key}, ${c.family_label}, ${c.family_source},
-          ${c.keyword_kind}, ${c.version_kind}, ${c.internal_reason}
-        )
-        ON CONFLICT (snapshot_id, keyword_normalized) DO NOTHING
-      `,
-    ),
-  );
+export interface RankingSnapshot {
+  snapshot_id: string;
+  created_at: string;
+  updated_at_utc: string;
+  keywordCount: number;
+  candidateCount: number;
+  matchedCount: number;
+  complete: boolean;
+}
+
+/** 개수만 같고 다른 후보가 저장된 경우도 제외한다. 최근 목록은 쿼리 한 번에 확인한다. */
+export async function getRankingSnapshots(requestedId: string | null = null): Promise<RankingSnapshot[]> {
+  const rows = await sql`
+    WITH eligible AS (
+      SELECT s.snapshot_id, s.created_at, s.updated_at_utc
+      FROM snapshots s
+      WHERE s.pipeline_mode = 'realtime'
+        AND (${!snapshotPublicationReadsEnabled()}::boolean OR
+              COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed')
+    ), selected AS (
+      (SELECT * FROM eligible ORDER BY created_at DESC LIMIT 10)
+      UNION
+      SELECT * FROM eligible WHERE snapshot_id = ${requestedId}
+    )
+    SELECT s.*,
+      (SELECT count(*)::int FROM keywords k WHERE k.snapshot_id = s.snapshot_id) AS "keywordCount",
+      (SELECT count(*)::int FROM snapshot_candidates c WHERE c.snapshot_id = s.snapshot_id) AS "candidateCount",
+      (SELECT count(*)::int FROM keywords k
+         JOIN snapshot_candidates c ON c.snapshot_id = k.snapshot_id AND c.keyword_normalized = k.keyword_id
+         WHERE k.snapshot_id = s.snapshot_id) AS "matchedCount"
+    FROM selected s ORDER BY created_at DESC
+  ` as Omit<RankingSnapshot, "complete">[];
+  return rows.map((s) => ({
+    ...s,
+    complete: s.keywordCount > 0 && s.keywordCount === s.candidateCount && s.keywordCount === s.matchedCount,
+  }));
 }
 
 export async function getSnapshotCandidates(
@@ -2329,11 +2318,4 @@ export async function unlikeContent(
 
   const likeCount = await getContentLikeCount(contentType, contentId);
   return { liked: false, likeCount, changed };
-}
-
-export async function completeSnapshot(snapshotId: string, expectedCount: number): Promise<void> {
-  const rows = await sql`UPDATE snapshots SET publication_status='completed'
-    WHERE snapshot_id=${snapshotId} AND (SELECT COUNT(*) FROM keywords WHERE snapshot_id=${snapshotId}) = ${expectedCount}
-    RETURNING snapshot_id`;
-  if (rows.length !== 1) throw new Error('Snapshot completion count mismatch');
 }

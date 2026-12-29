@@ -3,8 +3,7 @@ import {
   getSnapshotCandidates,
   getRankingWeights,
   upsertRankingWeights,
-  getRecentSnapshots,
-  getLatestSnapshotWithKeywords,
+  getRankingSnapshots,
 } from "@/lib/db/queries";
 import { requireAdminRequest } from "@/lib/admin-auth";
 
@@ -17,60 +16,22 @@ export async function GET(req: NextRequest) {
     if (authError) return authError;
     const snapshotIdParam = req.nextUrl.searchParams.get("snapshotId");
 
-    // 최근 스냅샷 목록 (드롭다운용)
-    const recentSnapshots = await getRecentSnapshots(10, "realtime");
-
-    // 대상 스냅샷 결정
-    let targetSnapshotId = snapshotIdParam;
-    if (!targetSnapshotId) {
-      // 후보가 있는 스냅샷 찾기 (최신부터)
-      for (const snap of recentSnapshots) {
-        const candidates = await getSnapshotCandidates(snap.snapshot_id);
-        if (candidates.length > 0) {
-          targetSnapshotId = snap.snapshot_id;
-          break;
-        }
-      }
-      // 후보가 있는 스냅샷이 없으면 최신 스냅샷 사용
-      if (!targetSnapshotId) {
-        const latest = await getLatestSnapshotWithKeywords("realtime");
-        targetSnapshotId = latest?.snapshot_id ?? null;
-      }
-    }
-
-    if (!targetSnapshotId) {
-      return NextResponse.json({
-        candidates: [],
-        weights: await getRankingWeights(),
-        snapshotId: null,
-        updatedAt: null,
-        recentSnapshots: recentSnapshots.map((s) => ({
-          snapshot_id: s.snapshot_id,
-          updated_at_utc: s.updated_at_utc,
-          created_at: s.created_at,
-        })),
-      });
-    }
-
-    const [candidates, weights] = await Promise.all([
-      getSnapshotCandidates(targetSnapshotId),
+    const [recentSnapshots, weights] = await Promise.all([
+      getRankingSnapshots(snapshotIdParam),
       getRankingWeights(),
     ]);
-
-    const targetSnapshot = recentSnapshots.find(
-      (s) => s.snapshot_id === targetSnapshotId
-    );
-
+    const selected = snapshotIdParam
+      ? recentSnapshots.find((snapshot) => snapshot.snapshot_id === snapshotIdParam)
+      : recentSnapshots.find((snapshot) => snapshot.complete) ?? recentSnapshots[0];
+    if (snapshotIdParam && !selected) {
+      return NextResponse.json({ error: "Snapshot not found" }, { status: 404 });
+    }
+    const candidates = selected?.complete ? await getSnapshotCandidates(selected.snapshot_id) : [];
     return NextResponse.json({
-      candidates,
-      weights,
-      snapshotId: targetSnapshotId,
-      updatedAt: targetSnapshot?.updated_at_utc ?? null,
-      recentSnapshots: recentSnapshots.map((s) => ({
-        snapshot_id: s.snapshot_id,
-        updated_at_utc: s.updated_at_utc,
-        created_at: s.created_at,
-      })),
+      candidates, weights,
+      snapshotId: selected?.snapshot_id ?? null,
+      updatedAt: selected?.updated_at_utc ?? null,
+      recentSnapshots,
     });
   } catch (err) {
     console.error("[/api/admin/ranking-simulator][GET]", err);
@@ -102,7 +63,7 @@ export async function PUT(req: NextRequest) {
     }
 
     const parseWeight = (value: unknown, name: string): number => {
-      const num = Number(value);
+      const num = typeof value === "number" ? value : NaN;
       if (!Number.isFinite(num) || num < 0 || num > 1) {
         throw new Error(`${name} must be a number between 0 and 1`);
       }
@@ -132,6 +93,6 @@ export async function PUT(req: NextRequest) {
     if (status === 500) {
       console.error("[/api/admin/ranking-simulator][PUT]", err);
     }
-    return NextResponse.json({ error: message }, { status });
+    return NextResponse.json({ error: status === 400 ? message : "Internal server error" }, { status });
   }
 }

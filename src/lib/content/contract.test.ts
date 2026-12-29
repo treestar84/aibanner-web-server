@@ -143,8 +143,9 @@ test("new snapshots remain private until every expected keyword is committed", (
     queries,
     /COUNT\(\*\) FROM keywords WHERE snapshot_id=\$\{snapshotId\}\) = \$\{expectedCount\}/,
   );
-  assert.match(
-    pipeline,
-    /await completeSnapshot\(snapshotId, finalRanked.length\)/,
-  );
+  const commit = pipeline.indexOf("await persistSnapshot(");
+  const candidates = queries.indexOf("writeSnapshotCandidates(snapshotId, candidates)");
+  assert.ok(commit > pipeline.indexOf("const lightweightResults = await"));
+  assert.ok(candidates > queries.indexOf("INSERT INTO snapshots"));
+  assert.ok(candidates < queries.indexOf("await sql.transaction(queries"));
 });

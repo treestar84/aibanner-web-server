@@ -237,6 +237,16 @@ export function pickPrimarySource<T extends SourceLike>(
   return pickHighestQualitySource(scopedSources, keyword) ?? scopedSources[0];
 }
 
+/** 신규 발행과 재사용 모두 실제로 선택한 기사 유형을 저장한다. */
+export function resolveSnapshotSource<T extends SourceLike>(sources: T[], keyword: string) {
+  const preferredType = determinePrimaryType(sources);
+  const topSource = pickPrimarySource(sources, preferredType, keyword);
+  return {
+    primaryType: topSource ? classifySourceCategory(topSource) : preferredType,
+    topSource,
+  };
+}
+
 function pickHighestQualitySource<T extends SourceLike>(
   sources: readonly T[],
   keyword: string
