@@ -1,3 +1,4 @@
+import { keywordViewLifecycleDays } from "@/lib/api/bounded_integer";
 import Link from "next/link";
 import { EditorialShell } from "@/app/_components/editorial-shell";
 import editorial from "@/app/_components/editorial.module.css";
@@ -10,30 +11,6 @@ import { filterActiveSnapshotKeywords } from "@/lib/manual-keywords";
 import styles from "./styles.module.css";
 
 export const revalidate = 60;
-
-const DEFAULT_LIFECYCLE_DAYS = 3;
-
-function parsePositiveInt(
-  value: string | undefined,
-  fallback: number,
-  min: number,
-  max: number
-): number {
-  const parsed = Number.parseInt(value ?? "", 10);
-  if (!Number.isFinite(parsed)) return fallback;
-  if (parsed < min) return min;
-  if (parsed > max) return max;
-  return parsed;
-}
-
-function resolveLifecycleDays(): number {
-  return parsePositiveInt(
-    process.env.RETENTION_KEYWORD_VIEW_DAYS,
-    DEFAULT_LIFECYCLE_DAYS,
-    1,
-    30
-  );
-}
 
 function formatKST(utcString: string): string {
   return new Date(utcString).toLocaleString("ko-KR", {
@@ -87,7 +64,7 @@ export default async function BurningPage() {
     );
   }
 
-  const lifecycleDays = resolveLifecycleDays();
+  const lifecycleDays = keywordViewLifecycleDays();
   const hotKeywords = await getHotKeywords(
     lifecycleDays,
     100,
@@ -139,7 +116,7 @@ export default async function BurningPage() {
 
         {arranged.length === 0 ? (
           <div className={editorial.empty}>
-            최근 3일 조회 데이터가 아직 없습니다.
+            최근 {lifecycleDays}일 조회 데이터가 아직 없습니다.
           </div>
         ) : (
           <div className={styles.cloud}>
@@ -152,7 +129,7 @@ export default async function BurningPage() {
               return (
                 <Link
                   key={item.keyword_id}
-                  href={`/k/${encodeURIComponent(item.keyword_id)}?from=burning`}
+                  href={`/k/${encodeURIComponent(item.keyword_id)}?from=burning&snapshotId=${encodeURIComponent(item.snapshot_id)}`}
                   className={styles.tag}
                   style={
                     {

@@ -1,48 +1,30 @@
+import { boundedInteger, keywordViewLifecycleDays } from "@/lib/api/bounded_integer";
 import { NextRequest, NextResponse } from "next/server";
 import {
   getActiveManualKeywordIds,
   getHotKeywords,
-  getLatestSnapshot,
   getLatestSnapshotWithKeywords,
 } from "@/lib/db/queries";
 import { normalizePrimaryType } from "@/lib/pipeline/source_category";
 import { buildSnsDeeplinks } from "@/lib/pipeline/sns_deeplinks";
 import { parsePipelineMode } from "@/lib/pipeline/mode";
-import { buildFreshness, cacheControlByMode } from "@/lib/api/freshness";
+import { buildFreshness, cacheControlByMode, nextHotExpiry } from "@/lib/api/freshness";
 import { filterActiveSnapshotKeywords } from "@/lib/manual-keywords";
 
 export const runtime = "nodejs";
 export const revalidate = 0;
 
-function parsePositiveInt(
-  value: string | null | undefined,
-  fallback: number,
-  min: number,
-  max: number
-): number {
-  const parsed = Number.parseInt(value ?? "", 10);
-  if (!Number.isFinite(parsed)) return fallback;
-  if (parsed < min) return min;
-  if (parsed > max) return max;
-  return parsed;
-}
-
 export async function GET(req: NextRequest) {
   try {
     const url = new URL(req.url);
-    const limit = parsePositiveInt(url.searchParams.get("limit"), 10, 1, 50);
+    const limit = boundedInteger(url.searchParams.get("limit"), 10, 1, 50);
     const lang = url.searchParams.get("lang") === "en" ? "en" : "ko";
-    const lifecycleDays = parsePositiveInt(
-      process.env.RETENTION_KEYWORD_VIEW_DAYS,
-      3,
-      1,
-      30
-    );
+    const lifecycleDays = keywordViewLifecycleDays();
     const requestedMode = parsePipelineMode(url.searchParams.get("mode"), "realtime");
 
     const snapshot =
       (await getLatestSnapshotWithKeywords(requestedMode)) ??
-      (await getLatestSnapshot(requestedMode));
+      (await getLatestSnapshotWithKeywords());
     if (!snapshot) {
       return NextResponse.json(
         { error: "No snapshot available yet" },
@@ -62,13 +44,16 @@ export async function GET(req: NextRequest) {
       activeManualKeywordIds
     ).slice(0, limit);
 
+    const now = new Date();
+    const nextExpiryAt = nextHotExpiry(visibleKeywords);
     return NextResponse.json(
       {
         mode: snapshot.pipeline_mode,
-        freshness: buildFreshness(snapshot.updated_at_utc, snapshot.next_update_at_utc),
+        freshness: buildFreshness(snapshot.updated_at_utc, snapshot.next_update_at_utc, now),
         snapshotId: snapshot.snapshot_id,
         updatedAt: snapshot.updated_at_utc,
         lifecycleDays,
+        nextExpiryAt,
         topRankLimit: 10,
         items: visibleKeywords.map((kw) => {
           const localizedKeyword = lang === "en"
@@ -80,6 +65,8 @@ export async function GET(req: NextRequest) {
 
           return {
             id: kw.keyword_id,
+            // 조회수 목록은 여러 회차를 합친다. 상세 API는 이 회차의 행만 읽는다.
+            snapshotId: kw.snapshot_id,
             keyword: localizedKeyword,
             rank: kw.rank,
             deltaRank: kw.delta_rank,
@@ -109,7 +96,7 @@ export async function GET(req: NextRequest) {
       },
       {
         headers: {
-          "Cache-Control": cacheControlByMode(snapshot.pipeline_mode, "hot"),
+          "Cache-Control": cacheControlByMode(snapshot.pipeline_mode, "hot", snapshot.next_update_at_utc, now, nextExpiryAt),
         },
       }
     );

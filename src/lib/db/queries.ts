@@ -81,6 +81,7 @@ export interface Source {
 }
 
 export interface HotKeyword extends Keyword {
+  hot_expires_at_utc: string;
   snapshot_updated_at_utc: string;
   view_count: number;
   last_viewed_at: string | null;
@@ -1011,24 +1012,25 @@ export async function getHotKeywords(
   if (mode) {
     return (await sql`
       WITH active_keyword_ids AS (
-        SELECT DISTINCT k.keyword_id
+        SELECT k.keyword_id, MAX(s.created_at) + (${lifecycleDays} * INTERVAL '1 day') AS hot_expires_at_utc
         FROM keywords k
         JOIN snapshots s ON s.snapshot_id = k.snapshot_id
         WHERE k.rank <= ${topRankLimit}
           AND (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND s.pipeline_mode = ${mode}
-          AND s.created_at >= NOW() - (${lifecycleDays} * INTERVAL '1 day')
+          AND s.created_at > NOW() - (${lifecycleDays} * INTERVAL '1 day')
+        GROUP BY k.keyword_id
       ),
       latest_keywords AS (
         SELECT DISTINCT ON (k.keyword_id)
           k.*,
-          s.updated_at_utc AS snapshot_updated_at_utc
+          a.hot_expires_at_utc, s.updated_at_utc AS snapshot_updated_at_utc
         FROM keywords k
         JOIN snapshots s ON s.snapshot_id = k.snapshot_id
         JOIN active_keyword_ids a ON a.keyword_id = k.keyword_id
         WHERE (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND s.pipeline_mode = ${mode}
         ORDER BY k.keyword_id,
           (CASE WHEN k.summary_short IS NOT NULL AND k.summary_short != '' THEN 0 ELSE 1 END),
-          s.created_at DESC
+          s.created_at DESC, k.snapshot_id DESC
       )
       SELECT
         lk.*,
@@ -1039,30 +1041,31 @@ export async function getHotKeywords(
       ORDER BY
         COALESCE(vc.view_count, 0) DESC,
         vc.last_viewed_at DESC NULLS LAST,
-        lk.rank ASC
+        lk.rank ASC, lk.snapshot_updated_at_utc DESC, lk.keyword_id ASC
       LIMIT ${limit}
     `) as HotKeyword[];
   }
 
   return (await sql`
     WITH active_keyword_ids AS (
-      SELECT DISTINCT k.keyword_id
+      SELECT k.keyword_id, MAX(s.created_at) + (${lifecycleDays} * INTERVAL '1 day') AS hot_expires_at_utc
       FROM keywords k
       JOIN snapshots s ON s.snapshot_id = k.snapshot_id
       WHERE k.rank <= ${topRankLimit}
-        AND (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND s.created_at >= NOW() - (${lifecycleDays} * INTERVAL '1 day')
+        AND (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND s.created_at > NOW() - (${lifecycleDays} * INTERVAL '1 day')
+      GROUP BY k.keyword_id
     ),
     latest_keywords AS (
       SELECT DISTINCT ON (k.keyword_id)
         k.*,
-        s.updated_at_utc AS snapshot_updated_at_utc
+        a.hot_expires_at_utc, s.updated_at_utc AS snapshot_updated_at_utc
       FROM keywords k
       JOIN snapshots s ON s.snapshot_id = k.snapshot_id
       JOIN active_keyword_ids a ON a.keyword_id = k.keyword_id
       WHERE (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed')
       ORDER BY k.keyword_id,
         (CASE WHEN k.summary_short IS NOT NULL AND k.summary_short != '' THEN 0 ELSE 1 END),
-        s.created_at DESC
+        s.created_at DESC, k.snapshot_id DESC
     )
     SELECT
       lk.*,
@@ -1073,7 +1076,7 @@ export async function getHotKeywords(
     ORDER BY
       COALESCE(vc.view_count, 0) DESC,
       vc.last_viewed_at DESC NULLS LAST,
-      lk.rank ASC
+      lk.rank ASC, lk.snapshot_updated_at_utc DESC, lk.keyword_id ASC
     LIMIT ${limit}
   `) as HotKeyword[];
 }
@@ -1089,20 +1092,28 @@ export async function getKeywordById(
   return rows[0] ?? null;
 }
 
-export async function getKeywordInLatestSnapshot(
+/** 공유·목록 링크의 회차를 보존한다. 예전 영구 링크만 요약이 있는 최근 회차를 선택한다. */
+export async function getPublicKeywordForPage(
   keywordId: string,
-): Promise<Keyword | null> {
+  snapshotId: string | null,
+): Promise<(Keyword & { snapshot_updated_at_utc: string }) | null> {
   const rows = (await sql`
-    SELECT k.* FROM keywords k
+    SELECT k.*, s.updated_at_utc AS snapshot_updated_at_utc FROM keywords k
     JOIN snapshots s ON k.snapshot_id = s.snapshot_id
     WHERE k.keyword_id = ${keywordId}
-      AND (${!snapshotPublicationReadsEnabled()}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed')
+      AND (${snapshotId}::text IS NULL OR k.snapshot_id = ${snapshotId})
+      AND s.pipeline_mode = 'realtime'
+      AND COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed'
     ORDER BY
       (CASE WHEN k.summary_short IS NOT NULL AND k.summary_short != '' THEN 0 ELSE 1 END),
-      s.created_at DESC
+      s.created_at DESC, k.snapshot_id DESC
     LIMIT 1
-  `) as Keyword[];
+  `) as (Keyword & { snapshot_updated_at_utc: string })[];
   return rows[0] ?? null;
+}
+
+export async function getKeywordInLatestSnapshot(keywordId: string) {
+  return getPublicKeywordForPage(keywordId, null);
 }
 
 export async function insertKeyword(

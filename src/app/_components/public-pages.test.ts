@@ -15,11 +15,12 @@ const require = createRequire(import.meta.url);
 const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const notFoundError = new Error("NEXT_NOT_FOUND");
 const snapshot = {
-  snapshot_id: "fixture-snapshot", updated_at_utc: "2026-10-23T00:00:00Z",
+  pipeline_mode: "realtime", snapshot_id: "fixture-snapshot", updated_at_utc: "2026-10-23T00:00:00Z",
   next_update_at_utc: "2026-10-23T06:00:00Z",
 };
 const keywords = Array.from({ length: 10 }, (_, index) => ({
   snapshot_id: snapshot.snapshot_id, keyword_id: `keyword-${index + 1}`,
+  snapshot_updated_at_utc: snapshot.updated_at_utc,
   keyword: `English ${index + 1}`, keyword_ko: index === 1 ? "" : `소식 ${index + 1}`,
   rank: index + 1, delta_rank: index - 2, is_new: index === 0,
   summary_short: `요약 ${index + 1}`, top_source_domain: "example.com",
@@ -32,18 +33,22 @@ const pick = {
   link_url: "https://example.com/original", link_domain: "example.com",
 };
 
-type RouteProps = { params: Promise<{ id: string }>; searchParams: Promise<{ from?: string }> };
+type RouteProps = {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ from?: string | string[]; snapshotId?: string | string[] }>;
+};
 type PageModule = {
   default: (props?: RouteProps) => Promise<ReactElement>;
   revalidate: number;
-  generateMetadata: (props: Pick<RouteProps, "params">) => Promise<{ title: string }>;
+  generateMetadata: (props: Pick<RouteProps, "params"> & Partial<Pick<RouteProps, "searchParams">>) =>
+    Promise<{ title: string; description?: string }>;
 };
 
 function pageHarness(overrides: Record<string, unknown> = {}) {
   const calls: { name: string; args: unknown[] }[] = [];
   const values: Record<string, unknown> = {
     getLatestSnapshotWithKeywords: snapshot, getTopKeywords: keywords,
-    getKeywordInLatestSnapshot: keywords[0], getSourcesByKeyword: [],
+    getPublicKeywordForPage: keywords[0], getSourcesByKeyword: [],
     getHotKeywords: keywords, getActiveManualKeywordIds: new Set(),
     listExpertPicks: [pick], getExpertPickById: pick, ...overrides,
   };
@@ -80,9 +85,9 @@ function pageHarness(overrides: Record<string, unknown> = {}) {
   return {
     calls,
     page: (route: string) => load(resolve(appRoot, route, "page.tsx")) as PageModule,
-    async html(route: string, id = "keyword-1", from?: string) {
+    async html(route: string, id = "keyword-1", from?: string | string[], snapshotId?: string | string[]) {
       const page = this.page(route);
-      return renderToStaticMarkup(await page.default({ params: Promise.resolve({ id }), searchParams: Promise.resolve({ from }) }));
+      return renderToStaticMarkup(await page.default({ params: Promise.resolve({ id }), searchParams: Promise.resolve({ from, snapshotId }) }));
     },
   };
 }
@@ -97,7 +102,7 @@ test("public trend page preserves query limit, order, fallbacks and all detail d
   assert.equal(h.page("app").revalidate, 120);
   let previous = -1;
   for (const kw of keywords) {
-    const position = html.indexOf(`href="/k/${kw.keyword_id}"`);
+    const position = html.indexOf(`href="/k/${kw.keyword_id}?snapshotId=${snapshot.snapshot_id}"`);
     assert.ok(position > previous);
     previous = position;
     assert.ok(html.includes(kw.keyword_ko || kw.keyword));
@@ -128,7 +133,7 @@ test("keyword detail preserves source groups, external URLs, metadata and burnin
   const h = pageHarness({ getSourcesByKeyword: sources });
   const html = await h.html("k/[id]", "keyword-1", "BURNING");
   assert.deepEqual(h.calls, [
-    { name: "getKeywordInLatestSnapshot", args: ["keyword-1"] },
+    { name: "getPublicKeywordForPage", args: ["keyword-1", null] },
     { name: "getSourcesByKeyword", args: [snapshot.snapshot_id, "keyword-1"] },
   ]);
   assert.match(html, /href="\/burning" class="back"/);
@@ -141,27 +146,98 @@ test("keyword detail preserves source groups, external URLs, metadata and burnin
   assert.match(await h.html("k/[id]"), /href="\/app" class="back"/);
 });
 
+test("중복된 유입 경로가 있어도 첫 목적지로 돌아가고 본문을 표시한다", async () => {
+  const h = pageHarness();
+  const html = await h.html("k/[id]", "keyword-1", ["burning", "app"]);
+  assert.match(html, /href="\/burning" class="back"/);
+  assert.ok(html.includes(keywords[0].summary_short));
+  assert.match(await h.html("k/[id]", "keyword-1", []), /href="\/app" class="back"/);
+});
+
+test("공유한 회차를 본문과 미리보기에 적용하고 순위 밖에 묶인 소식에는 순위를 붙이지 않는다", async () => {
+  const snapshotId = "20261021_1100_KST";
+  const earlier = {
+    ...keywords[0], snapshot_id: snapshotId, snapshot_updated_at_utc: "2026-10-21T02:00:00Z",
+    summary_short: "그날 요약", group_key: "tools",
+  };
+  const h = pageHarness({ getPublicKeywordForPage: earlier });
+  const html = await h.html("k/[id]", "keyword-1", "burning", [snapshotId, "later"]);
+  assert.match(html, /그날 요약/);
+  assert.match(html, /10월 21일/);
+  assert.doesNotMatch(html, /articleRank|NEW/);
+  const metadata = await h.page("k/[id]").generateMetadata({
+    params: Promise.resolve({ id: "keyword-1" }), searchParams: Promise.resolve({ snapshotId }),
+  });
+  assert.equal(metadata.description, "그날 요약");
+  assert.deepEqual(h.calls, [
+    { name: "getPublicKeywordForPage", args: ["keyword-1", snapshotId] },
+    { name: "getSourcesByKeyword", args: [snapshotId, "keyword-1"] },
+    { name: "getPublicKeywordForPage", args: ["keyword-1", snapshotId] },
+  ]);
+});
+
+test("존재하지 않는 회차와 빈 회차는 같은 키워드의 다른 시점으로 바꾸지 않는다", async () => {
+  const h = pageHarness({ getPublicKeywordForPage: null });
+  for (const value of ["", " ", "not-found"]) {
+    await assert.rejects(h.html("k/[id]", "keyword-1", undefined, value), (e) => e === notFoundError);
+  }
+  assert.deepEqual(h.calls, [{ name: "getPublicKeywordForPage", args: ["keyword-1", "not-found"] }]);
+});
+
+test("기간이 지난 수동 키워드는 목록과 본문, 미리보기에서 동시에 숨긴다", async () => {
+  const active = { ...keywords[0], keyword_id: "manual_realtime_active" };
+  const expired = { ...keywords[1], keyword_id: "manual_realtime_expired" };
+  const h = pageHarness({
+    getTopKeywords: [active, expired, keywords[2]], getActiveManualKeywordIds: new Set([active.keyword_id]),
+    getPublicKeywordForPage: active,
+  });
+  const html = await h.html("app");
+  assert.ok(html.includes(active.keyword_id));
+  assert.ok(html.includes(keywords[2].keyword_id));
+  assert.ok(!html.includes(expired.keyword_id));
+  assert.match(await h.html("k/[id]", active.keyword_id), /소식 1/);
+  await assert.rejects(h.html("k/[id]", expired.keyword_id), (e) => e === notFoundError);
+  const metadata = await h.page("k/[id]").generateMetadata({ params: Promise.resolve({ id: expired.keyword_id }) });
+  assert.equal(metadata.title, "AI 트렌드 위젯");
+  assert.ok(!h.calls.some((call) => call.args[0] === expired.keyword_id));
+});
+
+test("15분 넘게 지난 예정 시각을 다음 업데이트로 안내하지 않는다", async () => {
+  const next = (ms: number) => pageHarness({
+    getLatestSnapshotWithKeywords: { ...snapshot, next_update_at_utc: new Date(Date.now() + ms).toISOString() },
+  }).html("app");
+  assert.match(await next(900_000), /다음 업데이트 예정/);
+  assert.match(await next(-60_000), /새 소식을 준비하고 있습니다/);
+  const late = await next(-901_000);
+  assert.match(late, /업데이트가 늦어지고 있습니다/);
+  assert.doesNotMatch(late, /다음 업데이트 예정/);
+});
+
 test("missing keywords stay 404; missing sources retain their empty state", async () => {
-  const h = pageHarness({ getKeywordInLatestSnapshot: null });
+  const h = pageHarness({ getPublicKeywordForPage: null });
   await assert.rejects(h.html("k/[id]"), (error) => error === notFoundError);
   assert.equal(h.calls.length, 1);
-  assert.match(await pageHarness().html("k/[id]"), /출처 데이터를 불러오는 중입니다/);
+  assert.match(await pageHarness().html("k/[id]"), /이 회차에 표시할 출처가 없습니다/);
 });
 
 test("burning preserves lifecycle bounds, query limits and encoded return links", async () => {
   const previous = process.env.RETENTION_KEYWORD_VIEW_DAYS;
   process.env.RETENTION_KEYWORD_VIEW_DAYS = "3";
   try {
-    const h = pageHarness({ getHotKeywords: [{ ...keywords[0], keyword_id: "한글 / 키워드" }] });
+    const h = pageHarness({ getHotKeywords: [{ ...keywords[0], keyword_id: "한글 / 키워드", snapshot_id: "older" }] });
     const html = await h.html("burning");
     assert.deepEqual(h.calls, [
       { name: "getLatestSnapshotWithKeywords", args: ["realtime"] },
       { name: "getHotKeywords", args: [3, 100, 10, "realtime"] },
       { name: "getActiveManualKeywordIds", args: ["realtime"] },
     ]);
-    assert.ok(html.includes(`/k/${encodeURIComponent("한글 / 키워드")}?from=burning`));
+    assert.ok(html.includes(`/k/${encodeURIComponent("한글 / 키워드")}?from=burning&amp;snapshotId=older`));
     assert.match(html, /100/);
     assert.equal(h.page("burning").revalidate, 60);
+    process.env.RETENTION_KEYWORD_VIEW_DAYS = "8";
+    const empty = pageHarness({ getHotKeywords: [] });
+    assert.match(await empty.html("burning"), /최근 8일 조회 데이터/);
+    assert.deepEqual(empty.calls[1].args, [8, 100, 10, "realtime"]);
   } finally {
     if (previous === undefined) delete process.env.RETENTION_KEYWORD_VIEW_DAYS;
     else process.env.RETENTION_KEYWORD_VIEW_DAYS = previous;

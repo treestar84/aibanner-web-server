@@ -1,6 +1,9 @@
+import { cache } from "react";
+import { isManualKeywordId } from "@/lib/manual-keywords";
 import { notFound } from "next/navigation";
 import {
-  getKeywordInLatestSnapshot,
+  getActiveManualKeywordIds,
+  getPublicKeywordForPage,
   getSourcesByKeyword,
 } from "@/lib/db/queries";
 import type { Source } from "@/lib/db/queries";
@@ -15,13 +18,27 @@ export const revalidate = 900; // ISR: 15분
 
 // ─── Metadata ─────────────────────────────────────────────────────────────────
 
+type DetailQuery = { from?: string | string[]; snapshotId?: string | string[] };
+const first = (value?: string | string[]) => Array.isArray(value) ? value[0] : value;
+
+// 제목·공유 미리보기와 본문이 같은 회차와 공개 상태를 보도록 한다.
+const getVisibleKeyword = cache(async (id: string, snapshotId?: string) => {
+  if (snapshotId !== undefined && (!snapshotId.trim() || snapshotId.length > 100)) return null;
+  if (isManualKeywordId(id) && !(await getActiveManualKeywordIds("realtime")).has(id)) {
+    return null;
+  }
+  return getPublicKeywordForPage(id, snapshotId ?? null);
+});
+
 export async function generateMetadata({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams?: Promise<DetailQuery>;
 }): Promise<Metadata> {
-  const { id } = await params;
-  const keyword = await getKeywordInLatestSnapshot(id);
+  const [{ id }, query] = await Promise.all([params, searchParams]);
+  const keyword = await getVisibleKeyword(id, first(query?.snapshotId));
   if (!keyword) return { title: "AI 트렌드 위젯" };
   const displayKeyword = keyword.keyword_ko || keyword.keyword;
   return {
@@ -72,7 +89,7 @@ function SourceCard({ source }: { source: Source }) {
             <>
               <span>·</span>
               <span>
-                {new Date(source.published_at_utc).toLocaleDateString("ko-KR")}
+                {new Date(source.published_at_utc).toLocaleDateString("ko-KR", { timeZone: "Asia/Seoul" })}
               </span>
             </>
           )}
@@ -94,14 +111,14 @@ export default async function KeywordDetailPage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ from?: string }>;
+  searchParams: Promise<DetailQuery>;
 }) {
   const [{ id }, query] = await Promise.all([params, searchParams]);
-  const from = (query.from ?? "").toLowerCase();
+  const from = first(query.from)?.toLowerCase();
   const isBurningTheme = from === "burning";
   const backHref = isBurningTheme ? "/burning" : "/app";
   const backLabel = isBurningTheme ? "타는중 목록" : "트렌드 목록";
-  const keyword = await getKeywordInLatestSnapshot(id);
+  const keyword = await getVisibleKeyword(id, first(query.snapshotId));
   if (!keyword) notFound();
   const displayKeyword = keyword.keyword_ko || keyword.keyword;
 
@@ -137,11 +154,11 @@ export default async function KeywordDetailPage({
         {/* Header */}
         <header className={styles.articleHeader}>
           <div className={styles.articleHeading}>
-            <span className={styles.articleRank}>
-              #{keyword.rank}
-            </span>
+            {!keyword.group_key && (
+              <span className={styles.articleRank}>#{keyword.rank}</span>
+            )}
             <h1>{displayKeyword}</h1>
-            {keyword.is_new && (
+            {!keyword.group_key && keyword.is_new && (
               <span className={styles.deltaNew}>
                 NEW
               </span>
@@ -151,7 +168,10 @@ export default async function KeywordDetailPage({
             {keyword.summary_short}
           </p>
           <p className={styles.snapshot}>
-            Snapshot: {keyword.snapshot_id}
+            {new Date(keyword.snapshot_updated_at_utc).toLocaleString("ko-KR", {
+              timeZone: "Asia/Seoul", year: "numeric", month: "long", day: "numeric",
+              hour: "numeric", minute: "2-digit",
+            })} 기준
           </p>
         </header>
 
@@ -172,7 +192,7 @@ export default async function KeywordDetailPage({
 
           {grouped.length === 0 && (
             <p className={styles.empty}>
-              출처 데이터를 불러오는 중입니다.
+              이 회차에 표시할 출처가 없습니다.
             </p>
           )}
         </div>

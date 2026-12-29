@@ -1,4 +1,6 @@
-import { getLatestSnapshotWithKeywords, getTopKeywords } from "@/lib/db/queries";
+import { buildFreshness } from "@/lib/api/freshness";
+import { filterActiveSnapshotKeywords, isManualKeywordId } from "@/lib/manual-keywords";
+import { getActiveManualKeywordIds, getLatestSnapshotWithKeywords, getTopKeywords } from "@/lib/db/queries";
 import Link from "next/link";
 import Image from "next/image";
 import { EditorialShell } from "@/app/_components/editorial-shell";
@@ -48,9 +50,17 @@ export default async function TrendsPage() {
     );
   }
 
-  const keywords = (await getTopKeywords(snapshot.snapshot_id, 10)).filter(
+  const ranked = (await getTopKeywords(snapshot.snapshot_id, 10)).filter(
     (keyword) => !keyword.group_key,
   );
+  const keywords = ranked.some((kw) => isManualKeywordId(kw.keyword_id))
+    ? filterActiveSnapshotKeywords(ranked, await getActiveManualKeywordIds(snapshot.pipeline_mode))
+    : ranked;
+  const freshness = buildFreshness(snapshot.updated_at_utc, snapshot.next_update_at_utc);
+  const nextLabel = freshness.scheduleStatus === "delayed" ? "다음 업데이트가 늦어지고 있습니다."
+    : freshness.overdueSec === null ? ""
+    : freshness.overdueSec > 0 ? "새 소식을 준비하고 있습니다."
+    : "다음 업데이트 예정 " + formatKST(snapshot.next_update_at_utc) + " KST";
 
   return (
     <EditorialShell active="trends">
@@ -62,7 +72,7 @@ export default async function TrendsPage() {
         </div>
         <p className={styles.freshness}>
           <span>업데이트: {formatKST(snapshot.updated_at_utc)} KST</span>
-          <span>다음 업데이트: {formatKST(snapshot.next_update_at_utc)} KST</span>
+          {nextLabel && <span>{nextLabel}</span>}
         </p>
       </header>
 
@@ -81,7 +91,10 @@ export default async function TrendsPage() {
             const displayKeyword = kw.keyword_ko || kw.keyword;
             return (
               <li key={kw.keyword_id}>
-                <Link href={`/k/${kw.keyword_id}`} className={styles.trendLink}>
+                <Link
+                  href={`/k/${encodeURIComponent(kw.keyword_id)}?snapshotId=${encodeURIComponent(snapshot.snapshot_id)}`}
+                  className={styles.trendLink}
+                >
                   <span className={styles.rank}>{kw.rank}</span>
                   <div className={styles.storyCopy}>
                     <div className={styles.storyHeading}>
