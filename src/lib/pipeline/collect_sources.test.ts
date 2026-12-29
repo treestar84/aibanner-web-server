@@ -5,8 +5,8 @@ import type { EventContext } from "./event_context";
 import { FULL_SEARCH, NO_SEARCH, type SearchPlan } from "./search_budget";
 import { collectSources, mergeOriginSources, type TavilySource } from "./tavily";
 
-/** 유료 검색을 모두 대체 검색(Exa)으로 보내 요청 수를 센다. 네이버와 AI 키는 비워 둔다. */
-async function countSearches(plan: SearchPlan) {
+/** Tavily 키는 비우고 Exa 전송 직전 요청만 센다. */
+async function countSearches(plan: SearchPlan, fallback?: { exaPlan: SearchPlan }) {
   const names = ["TAVILY_API_KEY", "TAVILY_API_KEYS", "NAVER_CLIENT_ID", "NAVER_CLIENT_SECRET"] as const;
   const saved = Object.fromEntries([...names, "EXA_API_KEY"].map((name) => [name, process.env[name]]));
   const originalFetch = global.fetch;
@@ -19,7 +19,7 @@ async function countSearches(plan: SearchPlan) {
     return new Response(JSON.stringify({ results: [] }));
   }) as typeof fetch;
   try {
-    await collectSources("Widget 3", undefined, { plan, useTavily: false });
+    await collectSources("Widget 3", undefined, { plan, reserveExa: async () => true, ...fallback });
     return bodies;
   } finally {
     global.fetch = originalFetch;
@@ -36,6 +36,17 @@ test("소식 하나에 유료 검색은 많아야 두 번이다", async () => {
   assert.equal(full.filter((body) => body.includeDomains?.includes("reddit.com")).length, 1);
   assert.equal((await countSearches({ broad: true, community: false })).length, 1);
   assert.equal((await countSearches(NO_SEARCH)).length, 0);
+});
+
+test("Tavily를 쓸 수 없으면 미리 배정한 검색만 Exa에 요청한다", async () => {
+  assert.equal((await countSearches(FULL_SEARCH, { exaPlan: NO_SEARCH })).length, 0);
+  const broad = await countSearches(FULL_SEARCH, { exaPlan: { broad: true, community: false } });
+  assert.equal(broad.length, 1);
+  assert.equal(broad[0].includeDomains, undefined);
+  const community = await countSearches(FULL_SEARCH, { exaPlan: { broad: false, community: true } });
+  assert.equal(community.length, 1);
+  assert.ok(community[0].includeDomains?.includes("reddit.com"));
+  assert.equal((await countSearches(NO_SEARCH, { exaPlan: FULL_SEARCH })).length, 0);
 });
 
 test("다시 쓰는 소식은 새 기사를 앞에 더하고 겹친 주소는 한 번만 넣는다", () => {

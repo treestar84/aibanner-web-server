@@ -55,7 +55,7 @@ export async function exaSearch(
   const diagnosticStarted = Date.now();
   try {
     const res = await fetch("https://api.exa.ai/search", {
-      method: "POST",
+      method: "POST", redirect: "error",
       headers: {
         "x-api-key": apiKey,
         "content-type": "application/json",
@@ -94,7 +94,7 @@ export async function exaSearch(
     return selected;
   } catch (error) {
     recordDiagnostic("search_exa", diagnosticFailure(error), { requestCount: 1, durationMs: Date.now() - diagnosticStarted });
-    console.warn(`[exa] search failed: ${error instanceof Error ? error.message : String(error)}`);
+    console.warn("[exa] search failed", diagnosticFailure(error));
     return [];
   }
 }

@@ -1,94 +1,115 @@
-import { resolveTavilyApiKeys } from "./tavily_client_pool";
+import { resolveTavilyApiKeys, type CheckedKey } from "./tavily_client_pool";
 import { recordDiagnostic, diagnosticFailure } from "./diagnostics";
 
-/**
- * 유료 검색(Tavily) 한도를 한 달 내내 쓸 수 있게 나눠 쓴다.
- *
- * 남은 한도 ÷ 남은 회차로 이번 회차에 쓸 양을 정하므로, 많이 쓴 날 뒤에는 저절로 줄고
- * 적게 쓴 날 뒤에는 늘어난다. 남은 양은 Tavily가 알려 주는 값이라 따로 기록하지 않는다.
- */
-
-const DAY_MS = 24 * 60 * 60 * 1000;
-/** 앱 사용자가 직접 검색할 때 쓸 몫. */
+const DAY_MS = 86_400_000;
 const RESERVED_CREDITS = 40;
-/** 새 소식이 몰린 회차에는 평균보다 더 쓸 수 있다. 남은 양에 비례하므로 바닥나지는 않는다. */
 const BURST_FACTOR = 1.25;
-/** 남은 양을 확인하지 못했을 때 한 회차에 쓰는 양. 하루 두 번 돌아도 월 1,000회 안쪽이다. */
-export const FALLBACK_RUN_CREDITS = 14;
-/** 원본 기사가 이만큼 서로 다른 곳에서 나왔으면 뉴스 검색을 더 하지 않는다. */
 const SUFFICIENT_ORIGIN_DOMAINS = 3;
 
+interface Usage {
+  usage?: number;
+  limit?: number | null;
+}
 interface TavilyUsageResponse {
-  readonly key?: { readonly usage?: number; readonly limit?: number | null };
-  readonly account?: { readonly plan_usage?: number; readonly plan_limit?: number | null };
+  readonly key?: Usage;
+  readonly workspace?: Usage;
+  readonly account?: {
+    readonly current_plan?: string;
+    readonly plan_usage?: number;
+    readonly plan_limit?: number | null;
+    readonly paygo_usage?: number;
+  };
 }
 
-function remainingOf(usage: number | undefined, limit: number | null | undefined): number | null {
-  if (typeof usage !== "number" || typeof limit !== "number") return null;
-  return Math.max(0, limit - usage);
+function valid(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-/** 같은 계정의 키 여러 개는 한도를 함께 쓴다. 계정 사용량이 같으면 한 계정으로 보고 한 번만 센다. */
-export function sumRemainingCredits(responses: readonly TavilyUsageResponse[]): number | null {
-  const byAccount = new Map<string, number>();
-  responses.forEach((response) => {
-    const plan = remainingOf(response.account?.plan_usage, response.account?.plan_limit);
-    const key = remainingOf(response.key?.usage, response.key?.limit);
-    const known = [plan, key].filter((value): value is number => value !== null);
-    if (known.length === 0) return;
-    const account = `${response.account?.plan_usage ?? "?"}/${response.account?.plan_limit ?? "?"}`;
-    byAccount.set(account, Math.max(byAccount.get(account) ?? 0, Math.min(...known)));
-  });
-  if (byAccount.size === 0) return null;
-  return [...byAccount.values()].reduce((sum, value) => sum + value, 0);
+/** 종량제와 미확인 잔액은 가용 예산에서 제외한다. null 한도는 키별 제한이 없는 경우다. */
+export function remainingCredits(response: TavilyUsageResponse): number | null {
+  const account = response?.account;
+  if (!account || !valid(account.plan_usage) || !valid(account.plan_limit) ||
+      !/^(researcher|free)$/i.test(account.current_plan ?? "") ||
+      !valid(account.paygo_usage) || account.paygo_usage > 0 || !response.key) return null;
+  let remaining = Math.min(account.plan_limit, 1000) - account.plan_usage;
+  for (const scope of [response.key, response.workspace]) {
+    if (scope === undefined) continue;
+    if (!scope || !valid(scope.usage)) return null;
+    if (scope.limit === null) continue;
+    if (!valid(scope.limit)) return null;
+    remaining = Math.min(remaining, scope.limit - scope.usage);
+  }
+  return Math.max(0, remaining);
 }
 
-/** Tavily에 남은 이번 달 한도. 이 조회는 한도를 쓰지 않는다. 확인하지 못하면 null. */
-export async function fetchRemainingCredits(
-  apiKeys: readonly string[] = resolveTavilyApiKeys()
-): Promise<number | null> {
-  if (apiKeys.length === 0) return 0;
+/** 조직 ID가 없는 사용량 응답으로 계정 수를 추정하지 않는다. 확인된 최대 잔량만 배분하되
+ * 키의 실제 순서는 그대로 유지한다. 1번이 소진된 뒤에도 2번의 포함량이 남으면 계속 쓴다. */
+export async function checkTavilyCredits(
+  paused: ReadonlySet<number>,
+  keys = resolveTavilyApiKeys(),
+): Promise<{ available: CheckedKey[]; remaining: number | null }> {
+  const candidates = keys.map((apiKey, i) => ({ apiKey, ordinal: i + 1 }))
+    .filter(k => !paused.has(k.ordinal));
   const startedAt = Date.now();
-  const settled = await Promise.allSettled(
-    apiKeys.map(async (apiKey) => {
+  const result = await Promise.all(candidates.map(async ({ apiKey, ordinal }) => {
+    try {
       const response = await fetch("https://api.tavily.com/usage", {
         headers: { Authorization: `Bearer ${apiKey}` },
-        signal: AbortSignal.timeout(5_000),
+        redirect: "error", cache: "no-store", signal: AbortSignal.timeout(5_000),
       });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      return (await response.json()) as TavilyUsageResponse;
-    })
-  );
-  const responses = settled.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
-  const remaining = sumRemainingCredits(responses);
-  const failed = settled.find((result) => result.status === "rejected");
-  recordDiagnostic("search_budget", remaining !== null ? "ok" : failed ? diagnosticFailure(failed.reason) : "failure", {
-    requestCount: apiKeys.length,
-    durationMs: Date.now() - startedAt,
+      if (!response.ok) {
+        await response.body?.cancel();
+        recordDiagnostic("tavily_usage", "http_error", { maxHttpStatus: response.status });
+        return null;
+      }
+      const remaining = remainingCredits(await response.json());
+      return remaining === null ? null : { apiKey, ordinal, remaining };
+    } catch (error) {
+      recordDiagnostic("tavily_usage", diagnosticFailure(error));
+      return null;
+    }
+  }));
+  const checked = result.filter((item): item is CheckedKey => item !== null);
+  const available = checked.filter(k => k.remaining > 0);
+  const remaining = !checked.length && candidates.length ? null : Math.max(0, ...checked.map(k => k.remaining));
+  recordDiagnostic("search_budget", remaining === null ? "failure" : "ok", {
+    requestCount: candidates.length, outputCount: available.length,
+    skippedCount: keys.length - available.length, durationMs: Date.now() - startedAt,
   });
-  return remaining;
+  console.log("[search] eligibility", keys.map((_, i) => {
+    const key = checked.find(k => k.ordinal === i + 1);
+    return paused.has(i + 1) ? "paused" : !key ? "unverified" : key.remaining ? "ready" : "empty";
+  }));
+  return { available, remaining };
 }
 
-export interface RunCreditInput {
-  readonly remaining: number | null;
-  readonly now: Date;
-  /** 최근에 실제로 하루 몇 번 돌았는지. 예약 시각이 아니라 실적으로 나눈다. */
-  readonly runsPerDay: number;
-}
-
-/** 한도는 매달 1일(UTC)에 다시 채워진다. */
-export function calculateRunCredits({ remaining, now, runsPerDay }: RunCreditInput): number {
-  if (remaining === null) return FALLBACK_RUN_CREDITS;
+export function calculateRunCredits({ remaining, now, runsPerDay }: {
+  remaining: number | null; now: Date; runsPerDay: number;
+}): number {
+  if (remaining === null || !valid(remaining) || !Number.isFinite(runsPerDay) || runsPerDay < 1) return 0;
   const usable = remaining - RESERVED_CREDITS;
   if (usable <= 0) return 0;
   const resetAt = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
-  const runsLeft = Math.max(1, ((resetAt - now.getTime()) / DAY_MS) * Math.max(1, runsPerDay));
+  const runsLeft = Math.max(1, ((resetAt - now.getTime()) / DAY_MS) * runsPerDay);
   return Math.max(1, Math.floor(Math.min(usable, (usable / runsLeft) * BURST_FACTOR)));
 }
 
-export function measureRunsPerDay(runTimes: readonly Date[], now: Date, days = 7): number {
-  const recent = runTimes.filter((time) => now.getTime() - time.getTime() <= days * DAY_MS);
-  return Math.max(1, recent.length / days);
+/** 무료 전용 팀의 월 사용 상한. 1,200회는 auto 기본 요금 기준 월 8.40달러다. */
+export const EXA_SEARCHES_PER_RUN = 10;
+export const EXA_SEARCHES_PER_MONTH = 1200;
+
+export function createExaReservation(reserve: () => Promise<boolean>) {
+  let attempts = 0;
+  return async () => {
+    if (attempts >= EXA_SEARCHES_PER_RUN) return false;
+    attempts++;
+    try {
+      return await reserve();
+    } catch {
+      recordDiagnostic("search_budget", "failure");
+      return false;
+    }
+  };
 }
 
 export interface SearchPlan {

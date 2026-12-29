@@ -4,24 +4,60 @@ import test from "node:test";
 import {
   allocateSearches,
   calculateRunCredits,
-  FALLBACK_RUN_CREDITS,
+  checkTavilyCredits, createExaReservation,
   FULL_SEARCH,
-  measureRunsPerDay,
   NO_SEARCH,
-  sumRemainingCredits,
+  remainingCredits,
 } from "./search_budget";
 
-const usage = (planUsage: number, planLimit: number, keyUsage = planUsage, keyLimit: number | null = null) => ({
+const usage = (planUsage: number, keyUsage = planUsage, keyLimit: number | null = null) => ({
   key: { usage: keyUsage, limit: keyLimit },
-  account: { plan_usage: planUsage, plan_limit: planLimit },
+  account: { current_plan: "Researcher", paygo_usage: 0, plan_usage: planUsage, plan_limit: 1000 },
 });
 
-test("같은 계정의 키는 한도를 한 번만 센다", () => {
-  assert.equal(sumRemainingCredits([usage(300, 1000), usage(300, 1000)]), 700);
-  assert.equal(sumRemainingCredits([usage(300, 1000), usage(900, 1000)]), 800);
-  assert.equal(sumRemainingCredits([usage(300, 1000, 90, 100)]), 10);
-  assert.equal(sumRemainingCredits([usage(1200, 1000)]), 0);
-  assert.equal(sumRemainingCredits([{}]), null);
+test("종량제·미확인 사용량을 배제하고 확인된 한도 중 최소값을 사용한다", () => {
+  assert.equal(remainingCredits(usage(300)), 700);
+  assert.equal(remainingCredits(usage(300, 90, 100)), 10);
+  assert.equal(remainingCredits({ ...usage(300), workspace: { usage: 97, limit: 100 } }), 3);
+  assert.equal(remainingCredits(usage(1200)), 0);
+  assert.equal(remainingCredits({}), null);
+  for (const extra of [{ current_plan: "other" }, { plan_usage: NaN }, { plan_limit: null }, { paygo_usage: 3 }]) {
+    assert.equal(remainingCredits({ ...usage(0), account: { ...usage(0).account, ...extra } }), null);
+  }
+});
+
+test("한 키의 조회 실패·소진·일시 정지와 같은 수치의 별개 키를 구분한다", async t => {
+  const keys = ["key-a", "key-b"];
+  const stats = [4, 4];
+  const calls: number[] = [];
+  t.mock.method(global, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, "https://api.tavily.com/usage");
+    const index = keys.indexOf(new Headers(init.headers).get("Authorization")!.slice(7));
+    calls.push(index);
+    return stats[index] === -1 ? Response.json({}, { status: 503 }) : Response.json(usage(stats[index]));
+  });
+  async function check(a: number, b: number, paused: number[] = []) {
+    stats.splice(0, 2, a, b);
+    const { available, remaining } = await checkTavilyCredits(new Set(paused), keys);
+    return [available.map(k => k.ordinal), remaining];
+  }
+  assert.deepEqual(await check(4, 4), [[1,2], 996]);
+  assert.deepEqual(await check(4, 5), [[1,2], 996]);
+  assert.deepEqual(await check(-1, 4), [[2], 996]);
+  assert.deepEqual(await check(1000, 4), [[2], 996]);
+  assert.deepEqual(await check(1000, 1000), [[], 0]);
+  assert.deepEqual(await check(-1, -1), [[], null]);
+  calls.length = 0;
+  assert.deepEqual(await check(4, 4, [1]), [[2], 996]);
+  assert.deepEqual(calls, [1]);
+});
+
+test("대체 검색은 동시 요청도 회차당 10회, 저장 실패 시 0회다", async () => {
+  let calls = 0;
+  const take = createExaReservation(async () => ++calls > 0);
+  assert.equal((await Promise.all(Array.from({ length: 36 }, take))).filter(Boolean).length, 10);
+  assert.equal(calls, 10);
+  assert.equal(await createExaReservation(async () => { throw Error("offline"); })(), false);
 });
 
 test("남은 한도를 남은 회차로 나눈다", () => {
@@ -30,7 +66,7 @@ test("남은 한도를 남은 회차로 나눈다", () => {
   assert.equal(calculateRunCredits({ remaining: 1000, now: monthStart, runsPerDay: 2 }), 19);
   assert.equal(calculateRunCredits({ remaining: 200, now: monthStart, runsPerDay: 2 }), 3);
   assert.equal(calculateRunCredits({ remaining: 40, now: monthStart, runsPerDay: 2 }), 0);
-  assert.equal(calculateRunCredits({ remaining: null, now: monthStart, runsPerDay: 2 }), FALLBACK_RUN_CREDITS);
+  assert.equal(calculateRunCredits({ remaining: null, now: monthStart, runsPerDay: 2 }), 0);
 });
 
 test("매 회차 다 써도 다음 달 1일까지 바닥나지 않는다", () => {
@@ -46,14 +82,6 @@ test("매 회차 다 써도 다음 달 1일까지 바닥나지 않는다", () =>
     assert.equal(starved, 0, `하루 ${runsPerDay}회`);
     assert.ok(remaining >= 40, "사용자 검색용 몫은 남는다");
   }
-});
-
-test("실제로 돌아간 횟수로 하루 회차를 센다", () => {
-  const now = new Date("2026-12-25T00:00:00Z");
-  const daysAgo = (days: number) => new Date(now.getTime() - days * 86_400_000);
-  assert.equal(measureRunsPerDay(Array.from({ length: 14 }, (_, index) => daysAgo(index / 2)), now), 2);
-  assert.equal(measureRunsPerDay([daysAgo(30)], now), 1);
-  assert.equal(measureRunsPerDay([], now), 1);
 });
 
 test("앞 순위부터 한 번씩 나눠 주고, 남으면 두 번째 검색을 준다", () => {

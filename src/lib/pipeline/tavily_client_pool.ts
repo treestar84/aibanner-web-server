@@ -1,13 +1,6 @@
-import { tavily } from "@tavily/core";
 import { recordDiagnostic, diagnosticFailure } from "./diagnostics";
 
-export type TavilyFailureKind = "quota" | "rate_limit" | "other";
-
-interface TavilyKeyState {
-  readonly disabledUntilMs: number;
-  readonly reason: TavilyFailureKind;
-  readonly failureCount: number;
-}
+export type TavilyFailureKind = "quota" | "rate_limit" | "auth" | "other";
 
 export type SearchTimeRange = "day" | "week" | "month";
 
@@ -22,10 +15,6 @@ interface TavilySearchResult {
   readonly content?: string;
   readonly publishedDate?: string;
 }
-
-const tavilyKeyStates = new Map<string, TavilyKeyState>();
-
-type TavilyClient = ReturnType<typeof tavily>;
 
 export function parsePositiveIntEnv(
   value: string | undefined,
@@ -55,7 +44,8 @@ export function resolveTavilyApiKeys(
 }
 
 export function classifyTavilyFailure(error: unknown): TavilyFailureKind {
-  const status = getErrorField(error, "status") ?? getErrorField(error, "statusCode");
+  const status = getErrorField(error, "status") ?? getErrorField(error, "statusCode") ??
+    getErrorField(getErrorField(error, "response"), "status");
   const code = String(getErrorField(error, "code") ?? "").toLowerCase();
   const name = String(getErrorField(error, "name") ?? "").toLowerCase();
   const message = error instanceof Error
@@ -63,75 +53,30 @@ export function classifyTavilyFailure(error: unknown): TavilyFailureKind {
     : String(getErrorField(error, "message") ?? error ?? "").toLowerCase();
   const combined = `${code} ${name} ${message}`;
 
+  // @tavily/core는 detail.error가 있으면 본문 문구만, 없으면 "432 Error: …"를 던진다.
+  const http = Number(status ?? message.match(/^(\d{3}) error:/)?.[1]);
+  if (http === 401 || http === 403 || /unauthori[sz]ed|invalid api key|forbidden/.test(combined)) return "auth";
+  if (http === 432) return "quota";
   if (
-    combined.includes("quota") ||
-    combined.includes("credit") ||
-    combined.includes("billing") ||
-    combined.includes("insufficient") ||
-    combined.includes("exceeded")
-  ) {
-    return "quota";
-  }
-  if (
-    Number(status) === 429 ||
+    http === 429 ||
     combined.includes("rate limit") ||
     combined.includes("ratelimit") ||
     combined.includes("too many requests") ||
-    combined.includes("throttle")
+    combined.includes("excessive requests") ||
+    combined.includes("throttl")
   ) {
     return "rate_limit";
   }
+  // 'deadline exceeded' 같은 일시 장애로 키를 하루 동안 비활성화하지 않는다.
+  if (
+    combined.includes("usage limit") ||
+    combined.includes("quota") ||
+    combined.includes("credit") ||
+    combined.includes("billing")
+  ) {
+    return "quota";
+  }
   return "other";
-}
-
-export async function fetchTavilySearch(
-  query: string,
-  options: {
-    readonly maxResults: number;
-    readonly timeRange: SearchTimeRange;
-    readonly includeDomains?: readonly string[];
-  },
-  cooldown: { readonly maxKeyAttempts: number; readonly rateLimitMinutes: number; readonly quotaHours: number }
-): Promise<TavilySearchResponse> {
-  const attempts = getTavilyKeyAttempts(cooldown.maxKeyAttempts);
-  if (attempts.length === 0) {
-    recordDiagnostic("search_tavily", "skipped");
-    return { status: "failed" };
-  }
-
-  for (const { apiKey, client } of attempts) {
-    const diagnosticStarted = Date.now();
-    try {
-      const res = await client.search(query, {
-        searchDepth: "basic",
-        maxResults: options.maxResults,
-        timeRange: options.timeRange,
-        includeImages: false,
-        ...(options.includeDomains ? { includeDomains: [...options.includeDomains] } : {}),
-      });
-      recordDiagnostic("search_tavily", res.results.length ? "ok" : "empty", {
-        requestCount: 1, outputCount: res.results.length, durationMs: Date.now() - diagnosticStarted,
-      });
-      return { status: "ok", results: res.results };
-    } catch (error) {
-      const failureKind = classifyTavilyFailure(error);
-      recordDiagnostic("search_tavily", failureKind === "other" ? diagnosticFailure(error) : failureKind, {
-        requestCount: 1, durationMs: Date.now() - diagnosticStarted,
-      });
-      if (failureKind !== "quota" && failureKind !== "rate_limit") {
-        console.warn(`[tavily] Search failed for query "${query}": ${errorMessage(error)}`);
-        return { status: "failed" };
-      }
-
-      markTavilyKeyFailure(apiKey, failureKind, cooldown);
-      console.warn(
-        `[tavily] ${failureKind} for key ${maskTavilyKey(apiKey)}; trying fallback key if available.`
-      );
-    }
-  }
-
-  console.warn(`[tavily] All available Tavily keys failed for query "${query}".`);
-  return { status: "failed" };
 }
 
 function splitEnvList(value: string | undefined): string[] {
@@ -141,11 +86,6 @@ function splitEnvList(value: string | undefined): string[] {
     .filter(Boolean);
 }
 
-function maskTavilyKey(apiKey: string): string {
-  if (apiKey.length <= 8) return "****";
-  return `${apiKey.slice(0, 4)}…${apiKey.slice(-4)}`;
-}
-
 function getErrorField(error: unknown, key: string): unknown {
   if (error && typeof error === "object" && key in error) {
     return Reflect.get(error, key);
@@ -153,51 +93,117 @@ function getErrorField(error: unknown, key: string): unknown {
   return undefined;
 }
 
-function getTavilyCooldownMs(
-  kind: TavilyFailureKind,
-  cooldown: { readonly rateLimitMinutes: number; readonly quotaHours: number }
-): number {
-  if (kind === "quota") return cooldown.quotaHours * 60 * 60 * 1000;
-  if (kind === "rate_limit") return cooldown.rateLimitMinutes * 60 * 1000;
-  return 0;
+export interface CheckedKey {
+  readonly apiKey: string;
+  readonly ordinal: number;
+  readonly remaining: number;
 }
 
-function markTavilyKeyFailure(
-  apiKey: string,
-  kind: TavilyFailureKind,
-  cooldown: { readonly rateLimitMinutes: number; readonly quotaHours: number }
-): void {
-  const cooldownMs = getTavilyCooldownMs(kind, cooldown);
-  if (cooldownMs <= 0) return;
+interface SearchOptions {
+  readonly maxResults: number;
+  readonly timeRange: SearchTimeRange;
+  readonly includeDomains?: readonly string[];
+}
 
-  const previous = tavilyKeyStates.get(apiKey);
-  tavilyKeyStates.set(apiKey, {
-    disabledUntilMs: Date.now() + cooldownMs,
-    reason: kind,
-    failureCount: (previous?.failureCount ?? 0) + 1,
+export type TavilyPool = ReturnType<typeof createTavilyPool>;
+type Pause = (ordinal: number, until: Date) => Promise<void>;
+
+function retryAfter(value: string | null, now: number) {
+  if (!value) return 0;
+  const until = /^\d+$/.test(value) ? now + Number(value) * 1000 : Date.parse(value);
+  return Number.isSafeInteger(until) && until < 8.64e15 ? until : 0;
+}
+
+function pauseUntil(kind: TavilyFailureKind, retry: string | null) {
+  const now = new Date();
+  const nextMonth = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
+  const minutes = parsePositiveIntEnv(process.env.TAVILY_RATE_LIMIT_COOLDOWN_MINUTES, 15, 1, 1440);
+  const hours = parsePositiveIntEnv(process.env.TAVILY_QUOTA_COOLDOWN_HOURS, 24, 1, 744);
+  const until = kind === "rate_limit" ? now.getTime() + minutes * 60_000
+    : Math.min(nextMonth, now.getTime() + hours * 3_600_000);
+  return new Date(Math.max(until, retryAfter(retry, now.getTime())));
+}
+
+function parseResults(data: unknown): TavilySearchResult[] {
+  const rows = getErrorField(data, "results");
+  if (!Array.isArray(rows)) throw new Error("Invalid search response");
+  return rows.flatMap((row) => {
+    if (!row || typeof row.url !== "string" || !/^https?:\/\//i.test(row.url)) return [];
+    return [{
+      url: row.url,
+      title: typeof row.title === "string" ? row.title : "",
+      content: typeof row.content === "string" ? row.content : undefined,
+      publishedDate: typeof row.published_date === "string" ? row.published_date : undefined,
+    }];
   });
 }
 
-function isTavilyKeyAvailable(apiKey: string): boolean {
-  const state = tavilyKeyStates.get(apiKey);
-  if (!state) return true;
-  if (Date.now() >= state.disabledUntilMs) {
-    tavilyKeyStates.delete(apiKey);
-    return true;
-  }
-  return false;
-}
-
-function getTavilyKeyAttempts(
-  maxKeyAttempts: number
-): Array<{ readonly apiKey: string; readonly client: TavilyClient }> {
-  const keys = resolveTavilyApiKeys().filter(isTavilyKeyAvailable);
-  return keys.slice(0, maxKeyAttempts).map((apiKey) => ({
-    apiKey,
-    client: tavily({ apiKey }),
+/** 확인한 키만 사용한다. 같은 회차의 병렬 요청은 한 키에 한 번씩 차례로 보내
+ * 소진·인증 오류를 받은 직후부터 대기 중인 요청도 모두 다음 키를 사용한다. */
+export function createTavilyPool(keys: readonly CheckedKey[], pause: Pause) {
+  const maxAttempts = parsePositiveIntEnv(process.env.TAVILY_MAX_KEY_ATTEMPTS, 2, 1, 10);
+  const states = keys.filter(k => k.remaining > 0).map(k => ({
+    ...k, queue: Promise.resolve(), attempts: 0, successes: 0, stopped: false,
   }));
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  const stats = () => states.map(({ ordinal, attempts, successes, stopped }) =>
+    ({ ordinal, attempts, successes, stopped }));
+  async function search(query: string, options: SearchOptions): Promise<TavilySearchResponse> {
+    let tried = 0;
+    for (const state of states) {
+      if (tried >= maxAttempts) break;
+      const previous = state.queue;
+      let release!: () => void;
+      state.queue = new Promise<void>(resolve => { release = resolve; });
+      await previous;
+      try {
+        if (state.stopped || state.remaining <= 0) continue;
+        tried++;
+        state.attempts++;
+        state.remaining--;
+        const start = Date.now();
+        // SDK에서 유실되는 상태·Retry-After를 유지한다. 응답 전문과 키는 기록하지 않는다.
+        const res = await fetch("https://api.tavily.com/search", {
+          method: "POST", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(10_000),
+          headers: { Authorization: `Bearer ${state.apiKey}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query, search_depth: "basic", max_results: Math.min(20, options.maxResults),
+            time_range: options.timeRange, include_images: false,
+            ...(options.includeDomains ? { include_domains: options.includeDomains } : {}),
+          }),
+        });
+        if (!res.ok) {
+          const body = await res.json().catch(() => null);
+          const kind = classifyTavilyFailure({ status: res.status,
+            message: body?.detail?.error ?? body?.detail ?? body?.error ?? "" });
+          const outcome = kind === "auth" || kind === "other" ? "http_error" : kind;
+          recordDiagnostic("search_tavily", outcome, { requestCount: 1, maxHttpStatus: res.status, durationMs: Date.now() - start });
+          console.warn(`[tavily] keySlot=${state.ordinal} outcome=${kind} http=${res.status}`);
+          if (kind === "other") {
+            if (res.status >= 500) state.stopped = true;
+            return { status: "failed" };
+          }
+          state.stopped = true;
+          await pause(state.ordinal, pauseUntil(kind, res.headers.get("retry-after")))
+            .catch(() => console.warn("[tavily] pause storage unavailable"));
+          continue;
+        }
+        const results = parseResults(await res.json());
+        state.successes++;
+        recordDiagnostic("search_tavily", results.length ? "ok" : "empty", {
+          requestCount: 1, outputCount: results.length, durationMs: Date.now() - start,
+        });
+        return { status: "ok", results };
+      } catch (error) {
+        // 통신 실패 요청은 처리 여부를 확신할 수 없으므로 같은 요청을 다른 키로 반복하지 않는다.
+        state.stopped = true;
+        recordDiagnostic("search_tavily", diagnosticFailure(error), { requestCount: 1 });
+        return { status: "failed" };
+      } finally {
+        release();
+      }
+    }
+    if (!tried) recordDiagnostic("search_tavily", "skipped");
+    return { status: "failed" };
+  }
+  return { search, stats };
 }

@@ -37,8 +37,9 @@ import {
 import {
   allocateSearches,
   calculateRunCredits,
-  fetchRemainingCredits,
-  measureRunsPerDay,
+  checkTavilyCredits,
+  createExaReservation,
+  EXA_SEARCHES_PER_RUN,
   NO_SEARCH,
   type SearchPlan,
 } from "./search_budget";
@@ -49,6 +50,8 @@ import { collectSources, mergeOriginSources, type TavilySource } from "./tavily"
 import { buildEventContext, normalizeUrlKey, type EventContext } from "./event_context";
 import { buildEvidenceNames, classifyEvidence, prepareArticle, sharesSpecificWord } from "./evidence_match";
 import { isExaEnabled } from "./exa_source";
+import { createTavilyPool, type TavilyPool } from "./tavily_client_pool";
+import { pausedSearchKeys, pauseSearchKey, reserveExaSearch } from "@/lib/db/pipeline-guards";
 import { withPipelineDiagnostics, withKeywordDiagnostics, setDiagnosticSnapshot, recordDiagnostic, observeSources, diagnosticFailure } from "./diagnostics";
 import { batchTranslateTitles, classifyKeywordType, naturalizeKeywordKo } from "./summarize";
 import { writeTopicSummary, type SummaryArticle } from "./topic_summary";
@@ -105,8 +108,6 @@ import {
 } from "@/lib/db/queries";
 import type { Snapshot, Source, SourceIngestionState } from "@/lib/db/queries";
 const RANKING_CANDIDATE_LIMIT = 20;
-/** Tavily 한도를 다 썼을 때 한 회차에 쓰는 대체 검색(Exa) 수. 월 무료 금액 안에 든다. */
-const EXA_SEARCHES_PER_RUN = 10;
 /** 이름표를 이어받을 때 돌아보는 기간. */
 const KEYWORD_NAME_HISTORY_DAYS = 90;
 const DEFAULT_DETAILED_KEYWORD_LIMIT = 10;
@@ -712,6 +713,9 @@ interface TopicWork {
   /** 저장된 요약을 새 기사로 다시 쓸지. */
   readonly refresh: boolean;
   readonly search: SearchPlan;
+  readonly exaSearch: SearchPlan;
+  readonly pool?: TavilyPool;
+  readonly reserveExa: () => Promise<boolean>;
 }
 
 interface TopicContent {
@@ -920,7 +924,6 @@ async function processKeyword(
   snapshotId: string,
   work: TopicWork,
   allowExternalEnrichment: boolean,
-  useTavily: boolean,
   localizationPrebatchMap: Map<string, { ko: string; en: string }>
 ): Promise<{ reused: boolean }> {
   const kw = item.keyword;
@@ -940,7 +943,9 @@ async function processKeyword(
   // 다시 쓰는 소식은 이미 조사한 출처에 새 기사만 더한다. 유료 검색은 처음 한 번뿐이다.
   const sourcesMap = stored
     ? mergeOriginSources(eventContext, stored.sources.map(toStoredTavilySource))
-    : await collectSources(kw.keyword, eventContext, { plan: work.search, useTavily });
+    : await collectSources(kw.keyword, eventContext, {
+      plan: work.search, pool: work.pool, exaPlan: work.exaSearch, reserveExa: work.reserveExa,
+    });
   const allSources = [...sourcesMap.news, ...sourcesMap.social, ...sourcesMap.data];
 
   const [ogMap, written] = await Promise.all([
@@ -1055,7 +1060,7 @@ async function planTopicWork(
   allItems: readonly RssItem[],
   history: readonly Snapshot[],
   now: Date
-): Promise<{ workById: Map<string, TopicWork>; useTavily: boolean }> {
+): Promise<{ workById: Map<string, TopicWork>; pool?: TavilyPool }> {
   const reusable = indexReusableTopics(
     await getSummarizedKeywords(history.map((snapshot) => snapshot.snapshot_id)),
     now
@@ -1106,26 +1111,27 @@ async function planTopicWork(
       keywordId: keyword.keywordId,
       originDomainCount: new Set(eventContext.articles.map((article) => article.domain)).size,
     }));
-  const remaining = needs.length > 0 ? await fetchRemainingCredits() : 0;
-  const tavilyCredits = calculateRunCredits({
-    remaining,
-    now,
-    runsPerDay: measureRunsPerDay(history.map((snapshot) => new Date(snapshot.created_at)), now),
-  });
-  const useTavily = tavilyCredits > 0;
-  const credits = useTavily ? tavilyCredits : isExaEnabled() ? EXA_SEARCHES_PER_RUN : 0;
+  const { available, remaining } = needs.length
+    ? await checkTavilyCredits(await pausedSearchKeys())
+    : { available: [], remaining: 0 };
+  const tavilyCredits = calculateRunCredits({ remaining, now, runsPerDay: resolveScheduleUtc().length });
+  const pool = tavilyCredits > 0 ? createTavilyPool(available, pauseSearchKey) : undefined;
+  const exaLimit = isExaEnabled() ? EXA_SEARCHES_PER_RUN : 0;
+  const reserveExa = createExaReservation(reserveExaSearch);
+  const credits = pool ? tavilyCredits : exaLimit;
   const searches = allocateSearches(needs, credits);
+  const exaSearches = allocateSearches(needs, Math.min(credits, exaLimit));
   const planned = [...searches.values()].reduce(
     (sum, plan) => sum + Number(plan.broad) + Number(plan.community),
     0
   );
   console.log(
     `[snapshot] Topic plan: new=${needs.length}, refresh=${refreshIds.size}, reuse=${drafts.length - needs.length - refreshIds.size}; ` +
-      `paid searches=${planned}/${credits} via ${useTavily ? "tavily" : "exa"}`
+      `paid searches=${planned}/${credits} via ${pool ? "tavily" : exaLimit ? "exa" : "none"}`
   );
 
   return {
-    useTavily,
+    pool,
     workById: new Map(
       drafts.map(({ keyword, eventContext, stored }) => [
         keyword.keywordId,
@@ -1134,6 +1140,8 @@ async function planTopicWork(
           stored,
           refresh: refreshIds.has(keyword.keywordId),
           search: searches.get(keyword.keywordId) ?? NO_SEARCH,
+          exaSearch: exaSearches.get(keyword.keywordId) ?? NO_SEARCH,
+          pool, reserveExa,
         },
       ])
     ),
@@ -1428,7 +1436,7 @@ async function runSnapshotPipelineInternal(
 
   // 7.5) 소식마다 할 일을 먼저 정한다. 유료 검색을 순위 순서대로 나눠 주고, 새 키워드의 이름
   // 번역을 한 번에 모아 부르기 위해서다.
-  const { workById, useTavily } = await planTopicWork(detailedRanked, allItems, historySnapshots, now);
+  const { workById, pool } = await planTopicWork(detailedRanked, allItems, historySnapshots, now);
   const newDetailedKeywordTexts = detailedRanked
     .filter((item) => !workById.get(item.keyword.keywordId)?.stored)
     .map((item) => item.keyword.keyword);
@@ -1452,11 +1460,12 @@ async function runSnapshotPipelineInternal(
         snapshotId,
         workById.get(item.keyword.keywordId)!,
         profile.allowExternalEnrichmentForNewKeywords || isManual,
-        useTavily,
         localizationPrebatchMap
       ));
     }
   );
+
+  if (pool) console.log("[search] key activity", pool.stats());
 
   // 9) 나머지 키워드는 검색 화면 노출용으로 lightweight 저장
   console.log("[snapshot] Step 9: Saving lightweight keywords for search chips...");

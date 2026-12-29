@@ -774,6 +774,17 @@ CREATE TABLE IF NOT EXISTS resource_budget (
 CREATE TABLE IF NOT EXISTS resource_lease (
   key TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL
 );
+CREATE TABLE IF NOT EXISTS snapshot_runs (
+  mode TEXT NOT NULL,
+  slot_utc TIMESTAMPTZ NOT NULL,
+  scheduled_utc TIMESTAMPTZ,
+  trigger_id TEXT UNIQUE,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  finished_at TIMESTAMPTZ,
+  status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'published', 'failed')),
+  snapshot_id TEXT,
+  PRIMARY KEY (mode, slot_utc)
+);
 CREATE TABLE IF NOT EXISTS uploaded_images (
   url TEXT PRIMARY KEY, owner TEXT NOT NULL, bytes INTEGER NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

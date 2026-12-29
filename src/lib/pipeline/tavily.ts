@@ -1,7 +1,7 @@
 import { classifySourceCategory, type PrimaryType } from "./source_category";
 import { collectNaverSources } from "./naver_search";
 import {
-  fetchTavilySearch,
+  type TavilyPool,
   parsePositiveIntEnv,
   type SearchTimeRange,
 } from "./tavily_client_pool";
@@ -84,25 +84,6 @@ const COMMUNITY_AND_DATA_DOMAINS = [
   "github.com",
   "huggingface.co",
 ];
-const TAVILY_MAX_KEY_ATTEMPTS = parsePositiveIntEnv(
-  process.env.TAVILY_MAX_KEY_ATTEMPTS,
-  2,
-  1,
-  10
-);
-const TAVILY_RATE_LIMIT_COOLDOWN_MINUTES = parsePositiveIntEnv(
-  process.env.TAVILY_RATE_LIMIT_COOLDOWN_MINUTES,
-  15,
-  1,
-  1440
-);
-const TAVILY_QUOTA_COOLDOWN_HOURS = parsePositiveIntEnv(
-  process.env.TAVILY_QUOTA_COOLDOWN_HOURS,
-  24,
-  1,
-  744
-);
-
 interface SearchRequest {
   readonly query: string;
   readonly typeHint: SourceType;
@@ -110,7 +91,7 @@ interface SearchRequest {
   readonly includeDomains?: readonly string[];
 }
 
-async function fetchByQuery(request: SearchRequest, useTavily: boolean): Promise<TavilySource[]> {
+async function fetchByQuery(request: SearchRequest, pool: TavilyPool | undefined, allowExa: boolean, reserve?: () => Promise<boolean>): Promise<TavilySource[]> {
   const options = {
     maxResults: RESULTS_PER_SEARCH,
     timeRange: request.timeRange,
@@ -131,17 +112,17 @@ async function fetchByQuery(request: SearchRequest, useTavily: boolean): Promise
     provider,
   });
 
-  if (useTavily) {
-    const response = await fetchTavilySearch(request.query, options, {
-      maxKeyAttempts: TAVILY_MAX_KEY_ATTEMPTS,
-      rateLimitMinutes: TAVILY_RATE_LIMIT_COOLDOWN_MINUTES,
-      quotaHours: TAVILY_QUOTA_COOLDOWN_HOURS,
-    });
+  if (pool) {
+    const response = await pool.search(request.query, options);
     // 정상으로 돌아온 "결과 없음"은 다시 찾지 않는다. 다른 곳에 또 물어봐도 요금만 든다.
     if (response.status === "ok") return response.results.map((result) => toSource(result, "tavily"));
   }
 
   if (!isExaEnabled()) return [];
+  if (!allowExa || !reserve || !(await reserve())) {
+    recordDiagnostic("search_exa", "skipped", { skippedCount: 1 });
+    return [];
+  }
   const exaResults = await exaSearch(request.query, options);
   recordDiagnostic("search_fallback", "fallback", { outputCount: exaResults.length });
   return exaResults.map((result) => toSource(result, "exa"));
@@ -198,13 +179,16 @@ export interface CollectSourcesOptions {
   /** 이 키워드에 쓸 유료 검색. 한 가지에 1회씩, 많아야 2회다. */
   readonly plan?: SearchPlan;
   /** 이번 달 Tavily 한도가 남아 있는지. 없으면 바로 대체 검색을 쓴다. */
-  readonly useTavily?: boolean;
+  readonly pool?: TavilyPool;
+  readonly reserveExa?: () => Promise<boolean>;
+  /** Tavily가 중간에 실패한 때도 회차에서 이 소식에 배정한 범위만 대체 검색한다. */
+  readonly exaPlan?: SearchPlan;
 }
 
 export async function collectSources(
   keyword: string,
   eventContext?: EventContext,
-  { plan: searchPlan = FULL_SEARCH, useTavily = true }: CollectSourcesOptions = {}
+  { plan: searchPlan = FULL_SEARCH, pool, reserveExa, exaPlan = searchPlan }: CollectSourcesOptions = {}
 ): Promise<Record<SourceType, TavilySource[]>> {
   const exact = exactMatchKeyword(keyword);
   const willSearch = searchPlan.broad || searchPlan.community;
@@ -220,12 +204,14 @@ export async function collectSources(
   const [naverSources, broad, community] = await Promise.all([
     collectNaverSources(keyword),
     searchPlan.broad
-      ? fetchByQuery({ query, typeHint: "news", timeRange: "week" }, useTavily)
+      ? fetchByQuery({ query, typeHint: "news", timeRange: "week" }, pool, exaPlan.broad, reserveExa)
       : Promise.resolve([]),
     searchPlan.community
       ? fetchByQuery(
           { query, typeHint: "social", timeRange: "month", includeDomains: COMMUNITY_AND_DATA_DOMAINS },
-          useTavily
+          pool,
+          exaPlan.community,
+          reserveExa
         )
       : Promise.resolve([]),
   ]);
