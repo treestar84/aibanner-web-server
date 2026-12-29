@@ -85,7 +85,7 @@ const COMMUNITY_AND_DATA_DOMAINS = [
   "huggingface.co",
 ];
 interface SearchRequest {
-  readonly query: string;
+  readonly query: () => Promise<string>;
   readonly typeHint: SourceType;
   readonly timeRange: SearchTimeRange;
   readonly includeDomains?: readonly string[];
@@ -112,18 +112,27 @@ async function fetchByQuery(request: SearchRequest, pool: TavilyPool | undefined
     provider,
   });
 
-  if (pool) {
-    const response = await pool.search(request.query, options);
+  if (pool?.canSearch()) {
+    const response = await pool.search(await request.query(), options);
+    // 이미 처리됐을 수 있는 요청은 다른 공급자에게 반복하지 않는다.
+    if (response.status === "unknown_delivery") return [];
     // 정상으로 돌아온 "결과 없음"은 다시 찾지 않는다. 다른 곳에 또 물어봐도 요금만 든다.
     if (response.status === "ok") return response.results.map((result) => toSource(result, "tavily"));
   }
 
   if (!isExaEnabled()) return [];
-  if (!allowExa || !reserve || !(await reserve())) {
+  const month = new Date().toISOString().slice(0, 7);
+  if (!allowExa || !reserve || !(await reserve()) || new Date().toISOString().slice(0, 7) !== month) {
     recordDiagnostic("search_exa", "skipped", { skippedCount: 1 });
     return [];
   }
-  const exaResults = await exaSearch(request.query, options);
+  const query = await request.query();
+  // 검색어를 만드는 동안 UTC 월이 바뀌면 지난달 예약을 이번 달에 쓰지 않는다.
+  if (new Date().toISOString().slice(0, 7) !== month) {
+    recordDiagnostic("search_exa", "skipped", { skippedCount: 1 });
+    return [];
+  }
+  const exaResults = await exaSearch(query, options);
   recordDiagnostic("search_fallback", "fallback", { outputCount: exaResults.length });
   return exaResults.map((result) => toSource(result, "exa"));
 }
@@ -191,15 +200,17 @@ export async function collectSources(
   { plan: searchPlan = FULL_SEARCH, pool, reserveExa, exaPlan = searchPlan }: CollectSourcesOptions = {}
 ): Promise<Record<SourceType, TavilySource[]>> {
   const exact = exactMatchKeyword(keyword);
-  const willSearch = searchPlan.broad || searchPlan.community;
-  const plan =
-    eventContext && willSearch
-      ? await buildSearchQueryPlanViaLlm(keyword, eventContext.articles)
-      : null;
-  const query =
-    plan && plan.disambiguationTerms.length > 0
+  // 확인된 Tavily 키 또는 승인된 Exa 예약이 있을 때만 생성한다.
+  // 일반·커뮤니티·대체 검색이 동시에 필요해도 한 주제의 계획은 하나다.
+  let planning: ReturnType<typeof buildSearchQueryPlanViaLlm> | undefined;
+  const query = async () => {
+    if (!eventContext) return exact;
+    planning ??= buildSearchQueryPlanViaLlm(keyword, eventContext.articles);
+    const plan = await planning;
+    return plan?.disambiguationTerms.length
       ? `${exact} ${plan.disambiguationTerms.join(" ")}`
       : exact;
+  };
 
   const [naverSources, broad, community] = await Promise.all([
     collectNaverSources(keyword),
@@ -231,7 +242,7 @@ export async function collectSources(
   const originSources = eventContext ? toOriginSources(eventContext) : [];
   // plan이 있어도 event_summary가 비어 있으면 원본 기사 제목으로 폴백해 게이트가 항상 작동하게 한다.
   const eventSummary =
-    plan?.eventSummary ||
+    (await planning)?.eventSummary ||
     (eventContext ? eventContext.articles.map((article) => article.title).slice(0, 3).join(" / ") : "");
   const gated = await filterByEventRelevance(keyword, eventSummary, relevant);
 

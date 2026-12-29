@@ -1,4 +1,6 @@
-import { resolveTavilyApiKeys, type CheckedKey } from "./tavily_client_pool";
+import {
+  pauseUntil, resolveTavilyApiKeys, TAVILY_SHARED_COOLDOWN, type CheckedKey, type Pause,
+} from "./tavily_client_pool";
 import { recordDiagnostic, diagnosticFailure } from "./diagnostics";
 
 const DAY_MS = 86_400_000;
@@ -18,6 +20,7 @@ interface TavilyUsageResponse {
     readonly plan_usage?: number;
     readonly plan_limit?: number | null;
     readonly paygo_usage?: number;
+    readonly paygo_limit?: number | null;
   };
 }
 
@@ -31,6 +34,9 @@ export function remainingCredits(response: TavilyUsageResponse): number | null {
   if (!account || !valid(account.plan_usage) || !valid(account.plan_limit) ||
       !/^(researcher|free)$/i.test(account.current_plan ?? "") ||
       !valid(account.paygo_usage) || account.paygo_usage > 0 || !response.key) return null;
+  // 사용량이 아직 0이어도 종량제 한도가 명시된 키로는 요청하지 않는다.
+  // 무료 응답의 null이나 구형 응답의 누락은 추가 크레딧으로 합산하지 않는다.
+  if (account.paygo_limit != null && account.paygo_limit !== 0) return null;
   let remaining = Math.min(account.plan_limit, 1000) - account.plan_usage;
   for (const scope of [response.key, response.workspace]) {
     if (scope === undefined) continue;
@@ -47,9 +53,12 @@ export function remainingCredits(response: TavilyUsageResponse): number | null {
 export async function checkTavilyCredits(
   paused: ReadonlySet<number>,
   keys = resolveTavilyApiKeys(),
+  pause?: Pause,
 ): Promise<{ available: CheckedKey[]; remaining: number | null; eligibility: string[] }> {
+  let sharedPause = paused.has(TAVILY_SHARED_COOLDOWN);
+  const isPaused = (ordinal: number) => sharedPause || paused.has(ordinal);
   const candidates = keys.map((apiKey, i) => ({ apiKey, ordinal: i + 1 }))
-    .filter(k => !paused.has(k.ordinal));
+    .filter(k => !isPaused(k.ordinal));
   const startedAt = Date.now();
   const result = await Promise.all(candidates.map(async ({ apiKey, ordinal }) => {
     try {
@@ -58,6 +67,13 @@ export async function checkTavilyCredits(
         redirect: "error", cache: "no-store", signal: AbortSignal.timeout(5_000),
       });
       if (!response.ok) {
+        if (response.status === 429) {
+          // 다른 키의 잔량 조회가 먼저 끝났어도 이 회차에는 전체 키로 검색하지 않는다.
+          sharedPause = true;
+          const until = pauseUntil("rate_limit", response.headers.get("retry-after"));
+          await pause?.(TAVILY_SHARED_COOLDOWN, until)
+            .catch(() => console.warn("[tavily] pause storage unavailable"));
+        }
         await response.body?.cancel();
         recordDiagnostic("tavily_usage", "http_error", { maxHttpStatus: response.status });
         return null;
@@ -69,16 +85,17 @@ export async function checkTavilyCredits(
       return null;
     }
   }));
-  const checked = result.filter((item): item is CheckedKey => item !== null);
+  const checked = sharedPause ? [] : result.filter((item): item is CheckedKey => item !== null);
   const available = checked.filter(k => k.remaining > 0);
-  const remaining = !checked.length && candidates.length ? null : Math.max(0, ...checked.map(k => k.remaining));
+  const remaining = !sharedPause && !checked.length && candidates.length
+    ? null : Math.max(0, ...checked.map(k => k.remaining));
   recordDiagnostic("search_budget", remaining === null ? "failure" : "ok", {
     requestCount: candidates.length, outputCount: available.length,
     skippedCount: keys.length - available.length, durationMs: Date.now() - startedAt,
   });
   const eligibility = keys.map((_, i) => {
     const key = checked.find(k => k.ordinal === i + 1);
-    return paused.has(i + 1) ? "paused" : !key ? "unverified" : key.remaining ? "ready" : "empty";
+    return isPaused(i + 1) ? "paused" : !key ? "unverified" : key.remaining ? "ready" : "empty";
   });
   console.log("[search] eligibility", eligibility);
   return { available, remaining, eligibility };

@@ -120,10 +120,14 @@ test("9개 주제를 동시에 검색해도 소진된 키를 반복 호출하거
     return calls.slice();
   }
   assert.deepEqual(await run(0), [0,18,0]);
-  for (status of [432,401,403,429]) {
+  for (status of [432,401,403]) {
     assert.deepEqual(await run(), [1,18,0]);
     assert.deepEqual(pauses, [1]);
   }
+  // 429는 여러 키가 하나의 분당 한도를 공유할 수 있다. 다음 회차도 공통 대기한다.
+  status = 429;
+  assert.deepEqual(await run(), [1,0,10]);
+  assert.deepEqual(pauses, [0]);
   status = 432;
   both = true;
   assert.deepEqual(await run(), [1,1,10]);

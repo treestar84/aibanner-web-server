@@ -1049,7 +1049,7 @@ async function planTopicWork(
       originDomainCount: new Set(eventContext.articles.map((article) => article.domain)).size,
     }));
   const { available, remaining, eligibility = [] } = needs.length
-    ? await checkTavilyCredits(await pausedSearchKeys())
+    ? await checkTavilyCredits(await pausedSearchKeys(), undefined, pauseSearchKey)
     : { available: [], remaining: 0, eligibility: [] };
   const tavilyCredits = calculateRunCredits({ remaining, now, runsPerDay: resolveScheduleUtc().length });
   const pool = tavilyCredits > 0 ? createTavilyPool(available, pauseSearchKey) : undefined;

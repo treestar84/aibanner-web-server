@@ -7,7 +7,12 @@ export type SearchTimeRange = "day" | "week" | "month";
 /** 정상 응답이지만 결과가 없는 것(ok + 빈 배열)과, 호출 자체가 실패한 것을 구분한다. */
 export type TavilySearchResponse =
   | { readonly status: "ok"; readonly results: readonly TavilySearchResult[] }
-  | { readonly status: "failed" };
+  | { readonly status: "failed" }
+  | { readonly status: "unknown_delivery" };
+
+// 키 번호는 1부터 시작한다. 계정별 속도 제한의 독립성이 확인되지 않으면
+// 기존 대기 원장 0번에 전체 키가 함께 지킬 종료 시각을 보관한다.
+export const TAVILY_SHARED_COOLDOWN = 0;
 
 interface TavilySearchResult {
   readonly title: string;
@@ -55,10 +60,10 @@ export function classifyTavilyFailure(error: unknown): TavilyFailureKind {
 
   // @tavily/core는 detail.error가 있으면 본문 문구만, 없으면 "432 Error: …"를 던진다.
   const http = Number(status ?? message.match(/^(\d{3}) error:/)?.[1]);
+  if (http === 429) return "rate_limit";
   if (http === 401 || http === 403 || /unauthori[sz]ed|invalid api key|forbidden/.test(combined)) return "auth";
   if (http === 432) return "quota";
   if (
-    http === 429 ||
     combined.includes("rate limit") ||
     combined.includes("ratelimit") ||
     combined.includes("too many requests") ||
@@ -106,7 +111,7 @@ interface SearchOptions {
 }
 
 export type TavilyPool = ReturnType<typeof createTavilyPool>;
-type Pause = (ordinal: number, until: Date) => Promise<void>;
+export type Pause = (ordinal: number, until: Date) => Promise<void>;
 
 function retryAfter(value: string | null, now: number) {
   if (!value) return 0;
@@ -114,7 +119,7 @@ function retryAfter(value: string | null, now: number) {
   return Number.isSafeInteger(until) && until < 8.64e15 ? until : 0;
 }
 
-function pauseUntil(kind: TavilyFailureKind, retry: string | null) {
+export function pauseUntil(kind: TavilyFailureKind, retry: string | null) {
   const now = new Date();
   const nextMonth = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
   const minutes = parsePositiveIntEnv(process.env.TAVILY_RATE_LIMIT_COOLDOWN_MINUTES, 15, 1, 1440);
@@ -145,6 +150,7 @@ export function createTavilyPool(keys: readonly CheckedKey[], pause: Pause) {
   const states = keys.filter(k => k.remaining > 0).map(k => ({
     ...k, queue: Promise.resolve(), attempts: 0, successes: 0, stopped: false,
   }));
+  const canSearch = () => states.some(state => !state.stopped && state.remaining > 0);
   const stats = () => states.map(({ ordinal, attempts, successes, stopped }) =>
     ({ ordinal, attempts, successes, stopped }));
   async function search(query: string, options: SearchOptions): Promise<TavilySearchResponse> {
@@ -182,9 +188,16 @@ export function createTavilyPool(keys: readonly CheckedKey[], pause: Pause) {
             if (res.status >= 500) state.stopped = true;
             return { status: "failed" };
           }
-          state.stopped = true;
-          await pause(state.ordinal, pauseUntil(kind, res.headers.get("retry-after")))
+          const shared = kind === "rate_limit";
+          if (shared) {
+            for (const key of states) key.stopped = true;
+          } else {
+            state.stopped = true;
+          }
+          const until = pauseUntil(kind, res.headers.get("retry-after"));
+          await pause(shared ? TAVILY_SHARED_COOLDOWN : state.ordinal, until)
             .catch(() => console.warn("[tavily] pause storage unavailable"));
+          if (shared) return { status: "failed" };
           continue;
         }
         const results = parseResults(await res.json());
@@ -197,7 +210,7 @@ export function createTavilyPool(keys: readonly CheckedKey[], pause: Pause) {
         // 통신 실패 요청은 처리 여부를 확신할 수 없으므로 같은 요청을 다른 키로 반복하지 않는다.
         state.stopped = true;
         recordDiagnostic("search_tavily", diagnosticFailure(error), { requestCount: 1 });
-        return { status: "failed" };
+        return { status: "unknown_delivery" };
       } finally {
         release();
       }
@@ -205,5 +218,5 @@ export function createTavilyPool(keys: readonly CheckedKey[], pause: Pause) {
     if (!tried) recordDiagnostic("search_tavily", "skipped");
     return { status: "failed" };
   }
-  return { search, stats };
+  return { search, stats, canSearch };
 }

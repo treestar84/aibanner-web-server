@@ -1,4 +1,4 @@
-import { measureCompletion, safeModelError } from "./model_usage";
+import { measureCompletion, modelFetch, safeModelError } from "./model_usage";
 import type { RssItem } from "./rss";
 import OpenAI from "openai";
 import { isExcludedKeyword } from "./keyword_exclusions";
@@ -451,7 +451,7 @@ async function extractKeywordsViaLLM(
 ): Promise<LLMKeyword[]> {
   if (batches.length === 0) return [];
 
-  const client = new OpenAI();
+  const client = new OpenAI({ fetch: modelFetch });
   const allKeywords: LLMKeyword[] = [];
 
   for (const batch of batches) {
@@ -883,7 +883,7 @@ async function semanticMergeKeywords(
   if (keywords.length <= 3) return { keywords, candidateMap };
 
   const keywordTexts = keywords.map((kw) => kw.keyword);
-  const client = new OpenAI();
+  const client = new OpenAI({ fetch: modelFetch });
 
   try {
     const response = await measureCompletion(client.chat.completions.create({

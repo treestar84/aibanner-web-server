@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { measureCompletion, safeModelError, withModelUsage } from "./model_usage";
+import OpenAI from "openai";
+import { measureCompletion, modelFetch, safeModelError, withModelUsage } from "./model_usage";
 
 test("동시 회차의 토큰 집계는 격리하고 응답·프롬프트·키를 남기지 않는다", async t => {
   const lines: string[] = [];
@@ -45,4 +46,61 @@ test("회차 실패 시에도 사용량을 기록하고 원래 오류를 전달�
   assert.equal(logged.rejected, 1);
   assert.equal(logged.failures, 1);
   assert.doesNotMatch(lines.join(" "), /hidden/);
+});
+
+test("SDK 재시도를 포함한 실제 전송과 완료된 모델 호출을 구분한다", async t => {
+  const logs: string[] = [];
+  t.mock.method(console, "info", (...args: unknown[]) => logs.push(JSON.stringify(args)));
+  let sent = 0;
+  t.mock.method(global, "fetch", async () => {
+    if (++sent === 1) {
+      return Response.json({ error: { message: "hidden-error" } }, {
+        status: 503, headers: { "retry-after-ms": "1" },
+      });
+    }
+    return Response.json({ model: "gpt-4o-mini", choices: [],
+      usage: { prompt_tokens: 8, completion_tokens: 4 } });
+  });
+  const client = new OpenAI({ apiKey: "hidden-key", fetch: modelFetch, maxRetries: 1 });
+  const { modelUsage } = await withModelUsage(async () => {
+    await measureCompletion(client.chat.completions.create({
+      model: "gpt-4o-mini", messages: [{ role: "user", content: "hidden-prompt" }],
+    }));
+    return {};
+  });
+  assert.equal(sent, 2);
+  assert.equal(modelUsage.requests, 1);
+  assert.equal(modelUsage.mini.input, 8);
+  assert.equal(modelUsage.failures, 0);
+  assert.deepEqual(modelUsage.transport, {
+    attempts: 2, retries: 1, replies: 2, http429: 0, noResponse: 0,
+  });
+  assert.doesNotMatch(logs.join(" "), /hidden-/);
+});
+
+test("전송 오류와 한도·인증 오류를 구분하되 알 수 없는 429는 무리하게 분류하지 않는다", async t => {
+  const logs: string[] = [];
+  t.mock.method(console, "info", (...args: unknown[]) => logs.push(JSON.stringify(args)));
+  const lost = Object.assign(new TypeError("hidden-message"), { code: "ECONNRESET" });
+  t.mock.method(global, "fetch", async () => { throw lost; });
+  const { modelUsage } = await withModelUsage(async () => {
+    await assert.rejects(measureCompletion(modelFetch("https://example.org").then(() => ({}))), e => e === lost);
+    for (const [status, code, reason] of [
+      [401, "hidden-id", "auth"], [403, "hidden-id", "auth"], [402, "", "quota"],
+      [429, "insufficient_quota", "quota"], [429, "rate_limit_exceeded", "rate_limit"],
+      [429, "hidden-id", "unknown429"], [500, "hidden-id", "other"],
+    ] as const) {
+      const error = Object.assign(new Error("hidden-body"), { status, code });
+      assert.equal(safeModelError(error).reason, reason);
+      await assert.rejects(measureCompletion(Promise.reject(error)), e => e === error);
+    }
+    return {};
+  });
+  assert.deepEqual(modelUsage.transport, {
+    attempts: 1, retries: 0, replies: 0, http429: 0, noResponse: 1,
+  });
+  assert.deepEqual(modelUsage.failuresByReason, {
+    auth: 2, quota: 2, rate_limit: 1, unknown429: 1, transport: 1, other: 1,
+  });
+  assert.doesNotMatch(logs.join(" "), /hidden-/);
 });

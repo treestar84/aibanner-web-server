@@ -1,4 +1,4 @@
-import { measureCompletion, safeModelError } from "./model_usage";
+import { measureCompletion, modelFetch, safeModelError } from "./model_usage";
 import OpenAI from "openai";
 
 import { parsePositiveIntEnv } from "./tavily_client_pool";
@@ -55,7 +55,7 @@ export async function filterByEventRelevance(
     return candidates;
   }
 
-  const client = new OpenAI();
+  const client = new OpenAI({ fetch: modelFetch });
   const diagnosticStarted = Date.now();
 
   try {

@@ -1,4 +1,4 @@
-import { measureCompletion, safeModelError } from "./model_usage";
+import { measureCompletion, modelFetch, safeModelError } from "./model_usage";
 import OpenAI from "openai";
 
 function parseTranslatedLines(raw: string): string[] {
@@ -26,7 +26,7 @@ export async function batchTranslateTitles(
   targetLang: "ko" | "en"
 ): Promise<string[]> {
   if (titles.length === 0) return [];
-  const client = new OpenAI();
+  const client = new OpenAI({ fetch: modelFetch });
 
   const langLabel = targetLang === "ko" ? "Korean" : "English";
   const prompt = `Translate the following article titles to ${langLabel}.
@@ -71,7 +71,7 @@ export async function classifyKeywordType(
   keywords: string[]
 ): Promise<KeywordLocaleAction[]> {
   if (keywords.length === 0) return [];
-  const client = new OpenAI();
+  const client = new OpenAI({ fetch: modelFetch });
 
   const prompt = `You are classifying AI/tech trending keywords for Korean localization.
 
@@ -122,7 +122,7 @@ export async function naturalizeKeywordKo(
   keywords: string[]
 ): Promise<string[]> {
   if (keywords.length === 0) return [];
-  const client = new OpenAI();
+  const client = new OpenAI({ fetch: modelFetch });
 
   const prompt = `Convert each English tech keyword to the commonly used Korean form in Korean tech communities.
 

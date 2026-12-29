@@ -1,4 +1,4 @@
-import { measureCompletion, safeModelError } from "./model_usage";
+import { measureCompletion, modelFetch, safeModelError } from "./model_usage";
 import OpenAI from "openai";
 import { recordDiagnostic, diagnosticFailure } from "./diagnostics";
 
@@ -209,7 +209,7 @@ export async function writeTopicSummary(input: TopicSummaryInput): Promise<Topic
     recordDiagnostic("summary", "skipped");
     return null;
   }
-  const client = new OpenAI();
+  const client = new OpenAI({ fetch: modelFetch });
   const startedAt = Date.now();
   const today = new Date().toISOString().slice(0, 10);
   const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [

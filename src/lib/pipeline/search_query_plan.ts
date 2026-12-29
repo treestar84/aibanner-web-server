@@ -1,4 +1,4 @@
-import { measureCompletion, safeModelError } from "./model_usage";
+import { measureCompletion, modelFetch, pauseQueryPlanning, queryPlanningPaused, safeModelError } from "./model_usage";
 import OpenAI from "openai";
 
 import type { EventContextArticle } from "./event_context";
@@ -72,9 +72,10 @@ export async function buildSearchQueryPlanViaLlm(
   if (articles.length === 0) return null;
   if (!ENABLE_QUERY_CONTEXTUALIZATION) return null;
 
-  const client = new OpenAI();
+  if (queryPlanningPaused() || !process.env.OPENAI_API_KEY?.trim()) return null;
 
   try {
+    const client = new OpenAI({ fetch: modelFetch, maxRetries: 0, timeout: 15_000 });
     const response = await measureCompletion(client.chat.completions.create({
       model: process.env.OPENAI_MODEL ?? "gpt-4o-mini",
       messages: [
@@ -93,10 +94,11 @@ export async function buildSearchQueryPlanViaLlm(
     const content = response.choices[0]?.message?.content ?? "";
     return parseSearchQueryPlan(content, keyword);
   } catch (err) {
-    console.warn(
-      "[sources] Search query plan generation failed, skipping:",
-      safeModelError(err)
-    );
+    const failure = safeModelError(err);
+    if (failure.http === 429 || failure.reason === "auth" || failure.reason === "quota") {
+      pauseQueryPlanning();
+    }
+    console.warn("[sources] Search query plan generation failed, skipping:", failure);
     return null;
   }
 }

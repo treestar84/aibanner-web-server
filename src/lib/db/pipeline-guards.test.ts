@@ -32,6 +32,14 @@ test("중복 마이그레이션, 키별 일시 정지, 월간 Exa 최종 한 건
   await pauseSearchKey(2, new Date(Date.now() - 60_000));
   await pauseSearchKey(1, new Date(Date.now() - 60_000));
   assert.deepEqual([...await pausedSearchKeys()], [1]);
+  const { TAVILY_SHARED_COOLDOWN } = await import("../pipeline/tavily_client_pool");
+  const { checkTavilyCredits } = await import("../pipeline/search_budget");
+  await pauseSearchKey(TAVILY_SHARED_COOLDOWN, new Date(Date.now() + 60_000));
+  const fetchMock = t.mock.method(global, "fetch", async () => Response.json({}));
+  const check = await checkTavilyCredits(await pausedSearchKeys(), ["fixture-a", "fixture-b"]);
+  assert.deepEqual(check.eligibility, ["paused", "paused"]);
+  assert.equal(fetchMock.mock.callCount(), 0);
+  fetchMock.mock.restore();
   assert.equal(await reserveExaSearch(), true);
   await db.exec("UPDATE resource_budget SET used=1199 WHERE bucket='snapshot:exa'");
   await pruneResourceGuards();

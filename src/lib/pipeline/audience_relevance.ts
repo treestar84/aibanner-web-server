@@ -1,4 +1,4 @@
-import { measureCompletion, safeModelError } from "./model_usage";
+import { measureCompletion, modelFetch, safeModelError } from "./model_usage";
 import OpenAI from "openai";
 
 import type { NormalizedKeyword } from "./keywords";
@@ -124,7 +124,7 @@ export async function filterByAudienceRelevance(
 
   const highEngagementKeywordIds = buildHighEngagementKeywordIds(keywords, items);
 
-  const client = new OpenAI();
+  const client = new OpenAI({ fetch: modelFetch });
 
   try {
     const response = await measureCompletion(client.chat.completions.create({
