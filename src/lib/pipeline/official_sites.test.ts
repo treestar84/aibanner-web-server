@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { isOfficialSource } from "@/lib/pipeline/official_sites";
+import { isOfficialSource, sourceFlags } from "@/lib/pipeline/official_sites";
+
+test("목록에 실은 대표 링크와 공식 발표는 서로 독립적으로 표시한다", () => {
+  const keyword = { keyword: "Claude Opus 5", top_source_url: "https://example.com/article" };
+  assert.deepEqual(sourceFlags(keyword.top_source_url, keyword), { isPrimary: true, isOfficial: false });
+  assert.deepEqual(sourceFlags("https://www.anthropic.com/news/x", keyword), { isPrimary: false, isOfficial: true });
+  assert.equal(sourceFlags("", { ...keyword, top_source_url: null }).isPrimary, false);
+  for (const url of ["http://www.anthropic.com/news/x", "https://name@www.anthropic.com/news/x", "https://www.anthropic.com:8080/news/x"]) {
+    assert.equal(isOfficialSource(url, keyword), false);
+  }
+});
 
 const kimi = { keyword: "Moonshot Kimi 3.2" };
 

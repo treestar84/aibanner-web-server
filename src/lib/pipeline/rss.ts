@@ -1,7 +1,7 @@
 import { publicHttpUrl, safeFetchBytes } from "../safe-fetch";
 import Parser from "rss-parser";
 import type { KeywordBoostSource } from "./keyword_boost_policy";
-import { collectParts, type SourceReport } from "./source_report";
+import { collectParts, type SourceReport, type SourceSample } from "./source_report";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -279,10 +279,19 @@ export async function parseRssFeed(xml: string, config: RssFeedConfig, now = new
   };
 }
 
-async function fetchFeed(config: RssFeedConfig, cutoff: Date): Promise<RssItem[]> {
-  const { bytes } = await downloadRssFeed(config.url);
+async function fetchFeed(config: RssFeedConfig, cutoff: Date, sample: SourceSample): Promise<RssItem[]> {
+  const { bytes, status, retried } = await downloadRssFeed(config.url);
+  sample.http = status;
+  sample.attempts = retried ? 2 : 1;
+  if (!bytes.toString("utf8").trim()) {
+    sample.emptyDocument = true;
+    throw new Error("Empty RSS document");
+  }
   const { items, totalItems } = await parseRssFeed(bytes.toString("utf8"), config);
+  sample.raw = totalItems;
+  sample.dated = items.filter(({ publishedAt }) => publishedAt > cutoff).length;
   if (!items.length) {
+    if (totalItems === 0) sample.emptyDocument = true;
     throw new Error(totalItems === 0 ? "feed has no posts" : "no valid dated posts");
   }
   const newest = items.reduce((t, item) => Math.max(t, item.publishedAt.getTime()), 0);
@@ -298,7 +307,8 @@ export async function collectRssItems(
 ): Promise<SourceReport> {
   const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000);
   return collectParts(
-    feeds.map((feed) => ({ name: feed.title, collect: () => fetchFeed(feed, cutoff) })),
+    feeds.map((feed) => ({ name: feed.title, healthKey: "rss:" + feed.title,
+      collect: (sample) => fetchFeed(feed, cutoff, sample) })),
     { concurrency: 10 },
   );
 }

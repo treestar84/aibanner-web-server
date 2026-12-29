@@ -25,9 +25,27 @@ export interface SourceReport {
 
 export type SourceStatus = "ok" | "empty" | "partial" | "failed" | "disabled";
 
+/** Only fixed configuration keys and counters. Never include URLs, titles or response text. */
+export interface SourceSample {
+  http?: number;
+  attempts?: number;
+  raw?: number;
+  dated?: number;
+  emptyDocument?: boolean;
+}
+
+export function sourceOutcome(sample: SourceSample, accepted: number, failed: boolean) {
+  if (sample.emptyDocument) return "empty_document";
+  if (failed) return "failed";
+  if (accepted) return "accepted";
+  if (sample.raw === 0) return "empty_feed";
+  return sample.dated === 0 ? "no_recent" : "filtered";
+}
+
 export interface SourcePart {
+  readonly healthKey?: string;
   readonly name: string;
-  readonly collect: () => Promise<RssItem[]>;
+  readonly collect: (sample: SourceSample) => Promise<RssItem[]>;
 }
 
 /** 여러 피드로 이뤄진 소스를 모은다. 일부가 실패해도 나머지는 쓰고, 전부 실패하면 던진다. */
@@ -35,7 +53,30 @@ export async function collectParts(
   parts: readonly SourcePart[],
   options: { gapMs?: number; concurrency?: number } = {}
 ): Promise<SourceReport> {
-  const collect = async (part: SourcePart) => part.collect();
+  const successful = new Map<string, { channelId: string; count: number; latest: string | null }>();
+  const collect = async (part: SourcePart) => {
+    const sample: SourceSample = {};
+    let accepted: RssItem[] | undefined;
+    try {
+      accepted = await part.collect(sample);
+      if (part.healthKey) {
+        const latest = accepted.reduce((ts, item) => Math.max(ts, +item.publishedAt), 0);
+        successful.set(part.healthKey, { channelId: part.healthKey, count: accepted.length,
+          latest: latest ? new Date(latest).toISOString() : null });
+      }
+      return accepted;
+    } catch (err) {
+      const status = err instanceof Error && /HTTP (\d{3})\b/.exec(err.message);
+      if (status) sample.http = Number(status[1]);
+      throw err;
+    } finally {
+      if (part.healthKey) console.info("[source-part]", JSON.stringify({
+        source: part.healthKey, ...sample, accepted: accepted?.length ?? 0,
+        state: sourceOutcome(sample, accepted?.length ?? 0, !accepted),
+        ...(accepted && { successAt: new Date().toISOString() }),
+      }));
+    }
+  };
   const results: PromiseSettledResult<RssItem[]>[] = [];
   if (options.gapMs === undefined && options.concurrency !== undefined) {
     results.push(...(await mapWithConcurrency(parts, options.concurrency, collect)));
@@ -61,7 +102,8 @@ export async function collectParts(
   const items = results
     .flatMap((result) => (result.status === "fulfilled" ? result.value : []))
     .filter((item) => !seen.has(item.link) && seen.add(item.link));
-  return { items, partCount: parts.length, problems };
+  return { items, partCount: parts.length, problems,
+    ...(successful.size && { successfulChannels: Array.from(successful.values()) }) };
 }
 
 export function describeError(error: unknown): string {

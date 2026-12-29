@@ -45,6 +45,14 @@ interface OfficialKeyword {
   readonly keyword_en?: string | null;
 }
 
+/** 대표 기사는 회차에 저장된 주소로만 정한다. 공식 출처와 일치하지 않을 수도 있다. */
+export function sourceFlags(url: string, keyword: OfficialKeyword & { top_source_url: string | null }) {
+  return {
+    isOfficial: isOfficialSource(url, keyword),
+    isPrimary: Boolean(url) && url === keyword.top_source_url,
+  };
+}
+
 function mentions(text: string, name: string): boolean {
   return new RegExp(`(?<![a-z])${name}(?![a-z])`).test(text);
 }
@@ -55,6 +63,7 @@ export function isOfficialSource(url: string, keyword: OfficialKeyword): boolean
   let path: string;
   try {
     const parsed = new URL(url);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port) return false;
     host = parsed.hostname.toLowerCase().replace(/^www\./, "");
     path = `${parsed.pathname.toLowerCase().replace(/\/+$/, "")}/`;
   } catch {

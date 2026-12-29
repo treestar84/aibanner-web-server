@@ -2,13 +2,14 @@ export interface DefaultYoutubeRecommendChannel {
   channelId: string;
   name: string;
   handle: string;
+  previous?: { handle: string; name?: string };
 }
 
 export const DEFAULT_YOUTUBE_RECOMMEND_CHANNELS: DefaultYoutubeRecommendChannel[] = [
   { channelId: "UCQNE2JmbasNYbjGAcuBiRRg", name: "조코딩 JoCoding", handle: "@JoCoding" },
-  { channelId: "UCxj3eVTAv9KLdrowXcuCFDQ", name: "빌더 조쉬 Builder Josh", handle: "@builderJosh" },
-  { channelId: "UCxZ2AlaT0hOmxzZVbF_j_Sw", name: "코드팩토리", handle: "@codefactory" },
-  { channelId: "UC6xro-nRXlpa4A5UoeFKUDA", name: "커서맛피아", handle: "@cursormafia" },
+  { channelId: "UCxj3eVTAv9KLdrowXcuCFDQ", name: "빌더 조쉬 Builder Josh", handle: "@builderjoshkim", previous: { handle: "@builderJosh" } },
+  { channelId: "UCxZ2AlaT0hOmxzZVbF_j_Sw", name: "코드팩토리", handle: "@codefactory_official", previous: { handle: "@codefactory" } },
+  { channelId: "UC6xro-nRXlpa4A5UoeFKUDA", name: "바이브마피아", handle: "@vibematfia", previous: { handle: "@cursormafia", name: "커서맛피아" } },
   { channelId: "UCztt42h03X49HFRGW9--Bhg", name: "AI 보좌관", handle: "@aiadjunct" },
   { channelId: "UCLR3sD0KB_dWpvcsrLP0aUg", name: "오늘코드", handle: "@todaycode" },
   { channelId: "UCGU_CgteEqNSjiXcF0QfaKg", name: "데이터팝콘", handle: "@data.popcorn" },
@@ -29,14 +30,22 @@ export const DEFAULT_YOUTUBE_RECOMMEND_CHANNELS: DefaultYoutubeRecommendChannel[
   { channelId: "UCSOYuo3uOG3GCUFIeB4or7A", name: "AISchool", handle: "@aischool_ai" },
   { channelId: "UCqJNohiUt7qgGpKQh0O5yrQ", name: "잇다방 ITdabang", handle: "@itdabang" },
   { channelId: "UCouEEn-xhyTN9K6wSXjBbVQ", name: "AI싱크클럽", handle: "@AISyncClub" },
-  { channelId: "UCfZCgp-n4yLLEaX6E30Xh4w", name: "대모산 개발단", handle: "@대모산개발단" },
+  { channelId: "UCfZCgp-n4yLLEaX6E30Xh4w", name: "조코딩 AX 파트너스", handle: "@jocodingAXpartners", previous: { handle: "@대모산개발단", name: "대모산 개발단" } },
   { channelId: "UCXKXULkq--aSgzScYeLYJog", name: "단테랩스", handle: "@dante-labs" },
 ];
 
-export function buildYoutubeChannelUrl(channelId: string, handle?: string): string {
-  const normalizedHandle = (handle ?? "").trim();
-  if (normalizedHandle.startsWith("@")) {
-    return `https://www.youtube.com/${normalizedHandle}`;
-  }
-  return `https://www.youtube.com/channel/${channelId.trim()}`;
+/** 핸들은 변경되거나 다른 소유자에게 넘어갈 수 있다. 관리 화면과 재편집은 ID로 연다. */
+export function buildYoutubeChannelUrl(channelId: string): string {
+  return `https://www.youtube.com/channel/${encodeURIComponent(channelId.trim())}`;
+}
+
+export function youtubeChannelIdentity(id: string, name: string, handle: string) {
+  const seed = DEFAULT_YOUTUBE_RECOMMEND_CHANNELS.find(
+    (c) => c.channelId === id && c.previous?.handle === handle,
+  );
+  return {
+    channel_url: buildYoutubeChannelUrl(id),
+    channel_handle: seed?.handle ?? handle,
+    channel_name: seed && seed.previous?.name === name ? seed.name : name,
+  };
 }

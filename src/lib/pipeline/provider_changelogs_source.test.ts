@@ -66,3 +66,7 @@ test("문서 모양이 바뀌면 새 글 없음이 아니라 실패로 알린다
   assert.deepEqual(report.items, []);
   assert.deepEqual(report.problems, [{ part: "Claude API", reason: "no dated entries found" }]);
 });
+
+test("내일로 적힌 출시 예고를 현재 시각에 공개된 소식으로 바꾸지 않는다", () => {
+  assert.deepEqual(parseChangelogMarkdown("### December 26, 2026\n\n* Released the new model.", CLAUDE, NOW), []);
+});

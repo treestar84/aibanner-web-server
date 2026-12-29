@@ -3,7 +3,7 @@ import Parser from "rss-parser";
 import { readLimitedBody } from "../safe-fetch";
 import { toSafeYouTubeMetadataUrl } from "../youtube-video-type";
 import type { RssItem } from "./rss";
-import { collectParts, type SourceReport } from "./source_report";
+import { collectParts, type SourceReport, type SourceSample } from "./source_report";
 
 // ─── YouTube Channel List ────────────────────────────────────────────────────
 
@@ -54,7 +54,7 @@ const parser = new Parser<ChannelFields, VideoFields>({
   },
 });
 
-async function fetchFeed(channelId: string, deadline: AbortSignal): Promise<string> {
+async function fetchFeed(channelId: string, deadline: AbortSignal, sample: SourceSample): Promise<string> {
   const url = new URL("https://www.youtube.com/feeds/videos.xml");
   url.searchParams.set("channel_id", channelId);
   const signal = AbortSignal.any([deadline, AbortSignal.timeout(8000)]);
@@ -64,6 +64,8 @@ async function fetchFeed(channelId: string, deadline: AbortSignal): Promise<stri
       headers: { "User-Agent": "VibeNow/1.0", Accept: "application/atom+xml, application/xml" },
       redirect: "error", cache: "no-store", signal,
     });
+    sample.http = response.status;
+    sample.attempts = attempt + 1;
     if (response.ok) return (await readLimitedBody(response, 1024 * 1024)).toString("utf8");
     await response.body?.cancel();
     // 503만 한 번 더 시도한다. 서버가 긴 대기를 요청하면 다음 회차에 수집한다.
@@ -80,9 +82,15 @@ async function fetchFeed(channelId: string, deadline: AbortSignal): Promise<stri
 }
 
 async function fetchChannel(
-  channel: YouTubeChannel, cutoff: number, now: number, deadline: AbortSignal,
+  channel: YouTubeChannel, cutoff: number, now: number, deadline: AbortSignal, sample: SourceSample,
 ): Promise<RssItem[]> {
-  const feed = await parser.parseString(await fetchFeed(channel.channelId, deadline));
+  const xml = await fetchFeed(channel.channelId, deadline, sample);
+  if (!xml.trim()) {
+    sample.emptyDocument = true;
+    throw new Error("Empty YouTube feed document");
+  }
+  const feed = await parser.parseString(xml);
+  sample.raw = feed.items.length;
   const id = feed["yt:channelId"];
   // Atom 헤더는 UC 접두사를 생략할 수 있다. 영상별 ID는 접두사를 포함한다.
   if (id !== channel.channelId && id !== channel.channelId.slice(2)) {
@@ -91,12 +99,14 @@ async function fetchChannel(
   const name = (typeof feed.title === "string" && feed.title.trim()) || channel.name;
   const items: RssItem[] = [];
   let valid = 0;
+  sample.dated = 0;
   for (const item of feed.items) {
     const videoId = item["yt:videoId"];
     const link = toSafeYouTubeMetadataUrl(item.link ?? "");
     const title = typeof item.title === "string" ? item.title.trim() : "";
     // 수정 시각만 있는 오래된 영상이 새 소식으로 올라가지 않게 한다.
     const published = Date.parse(item.published ?? "");
+    if (published > cutoff && published <= now) sample.dated++;
     if (item["yt:channelId"] !== channel.channelId || !videoId || !/^[\w-]{11}$/.test(videoId) ||
         !link || !link.endsWith(videoId) || !title || !Number.isFinite(published) || published > now) continue;
     valid++;
@@ -118,18 +128,11 @@ export async function collectYoutubeItems(windowHours = 72): Promise<SourceRepor
   const now = Date.now();
   const cutoff = now - windowHours * 3_600_000;
   const deadline = AbortSignal.timeout(15_000);
-  const successfulChannels: { channelId: string; count: number; latest: string | null }[] = [];
-  const report = await collectParts(
+  return collectParts(
     YOUTUBE_CHANNELS.map((channel) => ({
-      name: channel.name,
-      collect: async () => {
-        const items = await fetchChannel(channel, cutoff, now, deadline);
-        const latest = items.length ? new Date(Math.max(...items.map(item => +item.publishedAt))).toISOString() : null;
-        successfulChannels.push({ channelId: channel.channelId, count: items.length, latest });
-        return items;
-      },
+      name: channel.name, healthKey: channel.channelId,
+      collect: (sample) => fetchChannel(channel, cutoff, now, deadline, sample),
     })),
     { concurrency: 4 },
   );
-  return { ...report, successfulChannels };
 }

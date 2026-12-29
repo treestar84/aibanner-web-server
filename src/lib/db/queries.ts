@@ -12,7 +12,7 @@ import {
   buildYoutubeThumbnailUrl,
   normalizeManualYoutubeText,
 } from "@/lib/manual-youtube";
-import { buildYoutubeChannelUrl } from "@/lib/youtube-recommend-channels";
+import { buildYoutubeChannelUrl, youtubeChannelIdentity } from "@/lib/youtube-recommend-channels";
 import type {
   YouTubeVideoFilter,
   YouTubeVideoType,
@@ -179,7 +179,10 @@ function toManualYoutubeLink(row: ManualYoutubeLinkRow): ManualYoutubeLink {
 function toYoutubeRecommendChannel(
   row: YoutubeRecommendChannelRow,
 ): YoutubeRecommendChannel {
-  return row;
+  return {
+    ...row,
+    ...youtubeChannelIdentity(row.channel_id, row.channel_name, row.channel_handle),
+  };
 }
 
 // ─── Manual keyword queries ───────────────────────────────────────────────────
@@ -696,13 +699,12 @@ export async function upsertYoutubeRecommendChannel(input: {
   const channelId = input.channelId.trim();
   const channelName = normalizeManualYoutubeText(input.channelName);
   const channelHandle = normalizeManualYoutubeText(input.channelHandle ?? "");
-  const channelUrl =
-    input.channelUrl?.trim() ||
-    buildYoutubeChannelUrl(channelId, channelHandle);
-
   if (!channelId) throw new Error("channelId is required");
   if (!channelName) throw new Error("channelName is required");
-  if (!channelUrl) throw new Error("channelUrl is required");
+  const channelUrl = buildYoutubeChannelUrl(channelId);
+  if (input.channelUrl && input.channelUrl.trim() !== channelUrl) {
+    throw new Error("채널 주소와 채널 ID가 다릅니다.");
+  }
 
   const rows = (await sql`
     INSERT INTO youtube_recommend_channels (
@@ -756,13 +758,12 @@ export async function updateYoutubeRecommendChannel(
   const channelId = input.channelId.trim();
   const channelName = normalizeManualYoutubeText(input.channelName);
   const channelHandle = normalizeManualYoutubeText(input.channelHandle ?? "");
-  const channelUrl =
-    input.channelUrl?.trim() ||
-    buildYoutubeChannelUrl(channelId, channelHandle);
-
   if (!channelId) throw new Error("channelId is required");
   if (!channelName) throw new Error("channelName is required");
-  if (!channelUrl) throw new Error("channelUrl is required");
+  const channelUrl = buildYoutubeChannelUrl(channelId);
+  if (input.channelUrl && input.channelUrl.trim() !== channelUrl) {
+    throw new Error("채널 주소와 채널 ID가 다릅니다.");
+  }
 
   const conflictRows = (await sql`
     SELECT id
@@ -890,7 +891,7 @@ export async function getSourceIngestionStates(): Promise<
 
 export type SourceCheckpoint = Omit<SourceIngestionState, "updated_at">;
 
-function writeSourceCheckpoints(states: readonly SourceCheckpoint[]) {
+export function writeSourceCheckpoints(states: readonly SourceCheckpoint[]) {
   return sql`
     INSERT INTO source_ingestion_state (
       source_key, last_success_at_utc, last_published_at_utc, last_item_count, last_window_hours

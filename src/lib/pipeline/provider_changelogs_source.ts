@@ -1,6 +1,6 @@
 import { safeFetchBytes } from "../safe-fetch";
 import type { RssItem } from "./rss";
-import { collectParts, type SourceReport } from "./source_report";
+import { collectParts, type SourceReport, type SourceSample } from "./source_report";
 
 // AI 회사가 문서 사이트에 올리는 공식 변경 기록. RSS는 없지만 같은 글을 마크다운으로도 준다.
 // OpenAI 변경 기록에는 날짜가 없어 넣지 않는다. OpenAI 소식은 공식 블로그 RSS로 받는다.
@@ -38,7 +38,8 @@ const ANNOUNCEMENT_HOUR_UTC = 18;
 export function parseChangelogMarkdown(
   markdown: string,
   changelog: ProviderChangelog,
-  now: Date
+  now: Date,
+  metrics?: { sample: SourceSample; cutoff: Date },
 ): RssItem[] {
   const entries: Array<{ publishedAt: Date; lines: string[] }> = [];
   let publishedAt: Date | null = null;
@@ -48,7 +49,7 @@ export function parseChangelogMarkdown(
     const heading = line.match(DATE_HEADING);
     if (heading) {
       const day = Date.parse(`${heading[1]} UTC`);
-      publishedAt = Number.isNaN(day)
+      publishedAt = Number.isNaN(day) || day > now.getTime()
         ? null
         : new Date(Math.min(now.getTime(), day + ANNOUNCEMENT_HOUR_UTC * 3_600_000));
       current = null;
@@ -62,6 +63,10 @@ export function parseChangelogMarkdown(
     }
   }
 
+  if (metrics) {
+    metrics.sample.raw = entries.length;
+    metrics.sample.dated = entries.filter(entry => entry.publishedAt > metrics.cutoff).length;
+  }
   return entries.flatMap((entry) => {
     const markdownText = entry.lines.join(" ");
     const lead = markdownText.match(/^\*\*(.+?)\*\*/)?.[1];
@@ -106,14 +111,16 @@ export async function collectProviderChangelogItems(
   const cutoff = new Date(now.getTime() - windowHours * 3_600_000);
   return collectParts(
     PROVIDER_CHANGELOGS.map((changelog) => ({
-      name: changelog.provider,
-      collect: async () => {
-        const { bytes } = await fetcher(changelog.markdownUrl, {
+      name: changelog.provider, healthKey: "changelog:" + changelog.provider,
+      collect: async (sample) => {
+        const { bytes, status } = await fetcher(changelog.markdownUrl, {
           maxBytes: 1024 * 1024, timeoutMs: 10_000, contentTypes: ["text/markdown", "text/plain"],
         });
-        const items = parseChangelogMarkdown(bytes.toString("utf8"), changelog, now);
-        // 문서 모양이 바뀌어 하나도 못 읽었으면 "새 글 없음"이 아니라 고장이다.
-        if (items.length === 0) throw new Error("no dated entries found");
+        sample.http = status;
+        const markdown = bytes.toString("utf8");
+        if (!markdown.trim()) sample.emptyDocument = true;
+        const items = parseChangelogMarkdown(markdown, changelog, now, { sample, cutoff });
+        if (!sample.raw) throw new Error("no dated entries found");
         return items.filter((item) => item.publishedAt > cutoff);
       },
     }))

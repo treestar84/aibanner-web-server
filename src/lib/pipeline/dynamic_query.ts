@@ -1,5 +1,3 @@
-import { getTopKeywords, getRecentSnapshots } from "../db/queries";
-
 // Phase 2-A §4.2.4 (PRD 2026-04-23 · audit-B#L240-251):
 // 한국어 사용자 우선 정책에 따라 검색어에 한국어 BASE term을 추가한다.
 // 영문/한국어를 분리 export 하여 향후 locale별 가중 또는 테스트가 쉽도록 함.
@@ -23,10 +21,11 @@ export const BASE_TERMS = [...BASE_TERMS_EN, ...BASE_TERMS_KO];
  * 키워드는 제외하여 echo chamber를 방지한다.
  * BASE_TERMS(EN 8 + KO 5 = 13) + 신규/희소 키워드(최대 7개) = 최대 20개.
  */
-export async function buildDynamicQuery(): Promise<string> {
+export async function buildDynamicTerms(): Promise<string[]> {
   try {
+    const { getTopKeywords, getRecentSnapshots } = await import("../db/queries");
     const snapshots = await getRecentSnapshots(3);
-    if (snapshots.length === 0) return BASE_TERMS.join(" OR ");
+    if (snapshots.length === 0) return [...BASE_TERMS];
 
     // 각 스냅샷별 Top 10 키워드 수집
     const keywordLists = await Promise.all(
@@ -54,13 +53,18 @@ export async function buildDynamicQuery(): Promise<string> {
       if (appearances >= 2) continue;
       if (term.length < 3 || term.length > 30) continue;
       if (BASE_TERMS.some((b) => b.toLowerCase() === term.toLowerCase())) continue;
-      dynamicTerms.push(term.includes(" ") ? `"${term}"` : term);
+      dynamicTerms.push(term);
     }
 
-    const allTerms = [...BASE_TERMS, ...dynamicTerms].slice(0, 20);
-    return allTerms.join(" OR ");
-  } catch (err) {
-    console.warn("[dynamic_query] Failed, using base query:", (err as Error).message);
-    return BASE_TERMS.join(" OR ");
+    return [...BASE_TERMS, ...dynamicTerms].slice(0, 20);
+  } catch {
+    console.warn("[dynamic_query] Keyword history unavailable, using base terms");
+    return [...BASE_TERMS];
   }
+}
+
+/** OR 연산자를 지원하는 검색기의 기존 문자열 형식을 유지한다. */
+export async function buildDynamicQuery(): Promise<string> {
+  const terms = await buildDynamicTerms();
+  return terms.map((term, i) => i >= BASE_TERMS.length && term.includes(" ") ? `"${term}"` : term).join(" OR ");
 }

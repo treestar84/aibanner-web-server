@@ -78,7 +78,14 @@ test("추천 영상의 채널별 실패와 새 글 없음, 정상 영상을 구�
   assert.deepEqual(mixed, {
     status: "partial", channels: 8, failedChannels: 3, inserted: 2, skipped: 6, unknownDuration: 0,
   });
-  assert.deepEqual(requests, [1, 1]); // 채널 조회와 일괄 등록
+  assert.deepEqual(requests, [1, 2]); // 채널 조회 후 영상과 성공 이력을 한 트랜잭션으로 등록
+  const savedStates = () => db.query<{ source_key: string; last_item_count: number }>(
+    "SELECT source_key, last_item_count FROM source_ingestion_state WHERE source_key LIKE 'recommend:youtube:%' ORDER BY 1",
+  );
+  const first = (await savedStates()).rows;
+  assert.equal(first.length, 5);
+  assert.equal(first.find(r => r.source_key.endsWith(":c4"))?.last_item_count, 2);
+  assert.ok(first.every(r => !/:c[123]$/.test(r.source_key)));
   const stored = async () => (await db.query(
     "SELECT video_type, duration_seconds, title FROM youtube_videos ORDER BY video_id",
   )).rows;
@@ -92,11 +99,15 @@ test("추천 영상의 채널별 실패와 새 글 없음, 정상 영상을 구�
   assert.deepEqual((await stored())[0], { video_type: "longform", duration_seconds: 615, title: "수정한 제목" });
   phase = "empty";
   assert.equal((await collect()).status, "empty");
+  const healthy = (await savedStates()).rows;
+  assert.equal(healthy.length, 8);
+  assert.ok(healthy.every(r => r.last_item_count === 0));
   phase = "outage";
   const outage = await collect();
   assert.equal(outage.status, "failed");
   assert.equal(outage.failedChannels, 8);
   assert.doesNotMatch(JSON.stringify(outage), /credential/);
-  assert.deepEqual(requests, [1, 1, 1, 1, 1, 1]);
+  assert.deepEqual(requests, [1, 2, 1, 2, 1, 1, 1]);
+  assert.deepEqual((await savedStates()).rows, healthy);
   assert.equal((await stored()).length, 2);
 });

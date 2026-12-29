@@ -4,7 +4,7 @@ import test from "node:test";
 import type { RssItem } from "./rss";
 import { collectRssItems } from "./rss";
 import { collectRedditItems } from "./reddit_source";
-import { canAdvanceWindow, collectParts, SourceDisabledError, statusOf } from "./source_report";
+import { canAdvanceWindow, collectParts, sourceOutcome, SourceDisabledError, statusOf } from "./source_report";
 
 const item = (link: string) => ({ link, title: link }) as RssItem;
 const ok = (name: string, ...links: string[]) => ({ name, collect: async () => links.map(item) });
@@ -103,4 +103,23 @@ test("피드의 동시 요청을 제한해도 순서·부분 실패·중복 제�
   assert.deepEqual(result.items.map((row) => row.title), ["0", "0", "1", "3", "4", "5", "6"]);
   assert.deepEqual(result.problems, [{ part: "2", reason: "timeout" }]);
   await assert.rejects(collectParts(parts, { concurrency: 0 }), /positive concurrency/);
+});
+
+test("수집 진단은 정상 무소식, 정책 제외, 빈 문서, 장애를 구분하고 실패 시각은 기록하지 않는다", async () => {
+  assert.equal(sourceOutcome({ raw: 0 }, 0, false), "empty_feed");
+  assert.equal(sourceOutcome({ raw: 12, dated: 0 }, 0, false), "no_recent");
+  assert.equal(sourceOutcome({ raw: 12, dated: 3 }, 0, false), "filtered");
+  assert.equal(sourceOutcome({ emptyDocument: true }, 0, true), "empty_document");
+  assert.equal(sourceOutcome({ http: 503 }, 0, true), "failed");
+  const report = await collectParts([
+    { name: "ok", healthKey: "stable", collect: async sample => {
+      Object.assign(sample, { raw: 3, dated: 1, http: 200 });
+      return [{ ...item("https://example.org/1"), publishedAt: new Date("2026-12-25T02:00:00Z") }];
+    } },
+    { ...broken("down"), healthKey: "unavailable" },
+    { ...ok("old"), healthKey: "quiet" },
+  ]);
+  assert.deepEqual(report.successfulChannels?.map(c => c.channelId).sort(), ["quiet", "stable"]);
+  assert.equal(report.successfulChannels?.find(c => c.channelId === "quiet")?.count, 0);
+  assert.equal(report.successfulChannels?.find(c => c.channelId === "stable")?.latest, "2026-12-25T02:00:00.000Z");
 });

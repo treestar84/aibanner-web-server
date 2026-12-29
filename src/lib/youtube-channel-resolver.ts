@@ -1,7 +1,7 @@
 import { buildYoutubeChannelUrl } from "@/lib/youtube-recommend-channels";
 
 const CHANNEL_ID_PATTERN = /^UC[A-Za-z0-9_-]{22}$/;
-const HANDLE_PATTERN = /^@[^/\s?#]+$/u;
+const HANDLE_PATTERN = /^@[^/\\\s?#@%]+$/u;
 
 export interface ResolvedYoutubeChannel {
   channelId: string;
@@ -22,10 +22,12 @@ function normalizeInput(input: string): { channelId?: string; handle?: string } 
 
   try {
     const url = new URL(trimmed);
-    if (url.protocol !== "https:" || !["youtube.com", "m.youtube.com"].includes(normalizeHost(url.hostname))) {
+    if (url.protocol !== "https:" || url.username || url.password || url.port ||
+        !["youtube.com", "m.youtube.com"].includes(normalizeHost(url.hostname))) {
       throw new Error("invalid");
     }
-    const segments = url.pathname.split("/").filter(Boolean);
+    const segments = url.pathname.split("/").filter(Boolean)
+      .map((value) => decodeURIComponent(value).normalize("NFKC"));
     if (segments.length === 1 && HANDLE_PATTERN.test(segments[0] ?? "")) {
       return { handle: segments[0] };
     }
@@ -57,6 +59,7 @@ export async function resolveYoutubeChannel(
   try {
     response = await fetch(url, {
       headers: { Accept: "application/json" },
+      redirect: "error",
       signal: AbortSignal.timeout(10_000),
     });
   } catch {
@@ -64,20 +67,22 @@ export async function resolveYoutubeChannel(
   }
   if (!response.ok) throw new Error("YouTube Data API에서 채널 정보를 가져오지 못했습니다.");
 
-  const body = (await response.json()) as {
+  const body = (await response.json().catch(() => null)) as null | {
     items?: Array<{ id?: string; snippet?: { title?: string; customUrl?: string } }>;
   };
-  const item = body.items?.[0];
-  const channelId = item?.id?.trim() ?? "";
-  const channelName = item?.snippet?.title?.trim() ?? "";
-  if (!CHANNEL_ID_PATTERN.test(channelId) || !channelName) {
+  const item = Array.isArray(body?.items) ? body.items[0] : null;
+  const channelId = typeof item?.id === "string" ? item.id.trim() : "";
+  const channelName = typeof item?.snippet?.title === "string" ? item.snippet.title.trim() : "";
+  if (!CHANNEL_ID_PATTERN.test(channelId) || !channelName ||
+      (input.channelId && channelId !== input.channelId)) {
     throw new Error("채널 ID 또는 이름을 확인할 수 없습니다.");
   }
-  const channelHandle = item?.snippet?.customUrl?.trim() || input.handle || "";
+  const custom = item?.snippet?.customUrl;
+  const channelHandle = (typeof custom === "string" && custom.trim()) || input.handle || "";
   return {
     channelId,
     channelName,
     channelHandle,
-    channelUrl: buildYoutubeChannelUrl(channelId, channelHandle),
+    channelUrl: buildYoutubeChannelUrl(channelId),
   };
 }
