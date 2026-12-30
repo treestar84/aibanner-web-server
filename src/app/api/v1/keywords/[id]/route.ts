@@ -1,10 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   getActiveManualKeywordIds,
-  getLatestSnapshotWithKeywords,
   getPublicKeywordForPage,
-  getRecentHotKeyword,
-  getKeywordById,
   getSourcesByKeyword,
   getKeywordSparkline,
 } from "@/lib/db/queries";
@@ -12,7 +9,6 @@ import { isManualKeywordId } from "@/lib/manual-keywords";
 import { isOfficialSource } from "@/lib/pipeline/official_sites";
 import { classifySourceCategory } from "@/lib/pipeline/source_category";
 import { buildSnsDeeplinks } from "@/lib/pipeline/sns_deeplinks";
-import { keywordViewLifecycleDays } from "@/lib/api/bounded_integer";
 
 export const runtime = "nodejs";
 export const revalidate = 0;
@@ -35,18 +31,8 @@ export async function GET(
       return NextResponse.json({ error: "Snapshot not found" }, { status: 404 });
     }
 
-    // 명시된 회차는 웹 미리보기와 동일한 공개 행만 읽는다. 구버전도
-    // 최신 행이 존재하면 낮은 순위나 짧은 요약을 이유로 바꾸지 않는다.
-    const latest = snapshotIdParam === null
-      ? await getLatestSnapshotWithKeywords("realtime", true)
-      : null;
-    const exact = snapshotIdParam !== null
-      ? await getPublicKeywordForPage(id, snapshotIdParam)
-      : latest && await getKeywordById(id, latest.snapshot_id);
-    const recovered = !exact && latest
-      ? await getRecentHotKeyword(id, keywordViewLifecycleDays())
-      : null;
-    const keyword = exact ?? recovered;
+    // 웹 본문 및 공유 미리보기와 같은 공개 회차에서 요약과 출처를 읽는다.
+    const keyword = await getPublicKeywordForPage(id, snapshotIdParam);
 
     if (!keyword) {
       return NextResponse.json({ error: "Keyword not found" }, { status: 404 });
@@ -145,7 +131,7 @@ export async function GET(
       },
       {
         headers: {
-          "Cache-Control": recovered || isManualKeywordId(keyword.keyword_id)
+          "Cache-Control": snapshotIdParam === null || isManualKeywordId(keyword.keyword_id)
             ? "private, no-store"
             : "public, s-maxage=900, stale-while-revalidate=300",
         },

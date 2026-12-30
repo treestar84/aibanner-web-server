@@ -1,5 +1,6 @@
 import { snapshotPublicationEnabled, snapshotPublicationReadsEnabled } from "@/lib/deferred-rollout";
 import { knownPublicationTime } from "@/lib/pipeline/source_publication_time";
+import { keywordViewLifecycleDays } from "@/lib/api/bounded_integer";
 import { sql } from "./client";
 import {
   buildExtendedManualKeywordWindow,
@@ -1156,24 +1157,35 @@ export async function getHotKeywords(
   `) as HotKeyword[];
 }
 
-/** 회차를 보내지 않는 구버전용. 최신 회차에 ID가 없을 때만 호출한다.
- * 공개 기간 안에 상위 10위로 요약이 발행된 해당 ID 한 건으로 제한한다. */
-export async function getRecentHotKeyword(
-  keywordId: string,
-  lifecycleDays: number,
-): Promise<Keyword | null> {
+type PublicKeyword = Keyword & { snapshot_updated_at_utc: string };
+
+/** 회차 미지정 상세용. 제목만 남은 순위가 설명을 가리지 않게 한다.
+ * 같은 ID가 다른 이름으로 재사용됐을 때는 과거의 다른 제품으로 넘어가지 않는다. */
+async function getRecentHotKeyword(keywordId: string): Promise<PublicKeyword | null> {
   const rows = (await sql`
-    SELECT k.* FROM snapshots s
-    JOIN keywords k ON k.snapshot_id = s.snapshot_id
-    WHERE k.keyword_id = ${keywordId}
-      AND s.pipeline_mode = 'realtime'
-      AND COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed'
-      AND s.created_at > NOW() - (${lifecycleDays} * INTERVAL '1 day')
-      AND s.created_at <= NOW()
-      AND k.rank BETWEEN 1 AND 10
-      AND BTRIM(k.summary_short) <> ''
-    ORDER BY s.created_at DESC, k.snapshot_id DESC LIMIT 1
-  `) as Keyword[];
+    WITH recent AS (
+      SELECT k.*, s.updated_at_utc AS snapshot_updated_at_utc, s.created_at AS published_at
+      FROM snapshots s JOIN keywords k ON k.snapshot_id = s.snapshot_id
+      WHERE k.keyword_id = ${keywordId}
+        AND s.pipeline_mode = 'realtime'
+        AND COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed'
+        AND s.created_at > NOW() - (${keywordViewLifecycleDays()} * INTERVAL '1 day')
+        AND s.created_at <= NOW()
+    )
+    SELECT k.* FROM recent k
+    WHERE k.summary_short ~ '[^[:space:]]'
+      AND LOWER(BTRIM(k.keyword)) = (
+        SELECT LOWER(BTRIM(keyword)) FROM recent ORDER BY published_at DESC, snapshot_id DESC LIMIT 1
+      )
+      AND (k.rank BETWEEN 1 AND 10 OR k.snapshot_id = (
+        SELECT s.snapshot_id FROM snapshots s
+        WHERE s.pipeline_mode = 'realtime' AND s.created_at <= NOW()
+          AND COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed'
+          AND EXISTS (SELECT 1 FROM keywords x WHERE x.snapshot_id = s.snapshot_id)
+        ORDER BY s.created_at DESC, s.snapshot_id DESC LIMIT 1
+      ))
+    ORDER BY k.published_at DESC, k.snapshot_id DESC LIMIT 1
+  `) as PublicKeyword[];
   return rows[0] ?? null;
 }
 
@@ -1192,19 +1204,17 @@ export async function getKeywordById(
 export async function getPublicKeywordForPage(
   keywordId: string,
   snapshotId: string | null,
-): Promise<(Keyword & { snapshot_updated_at_utc: string }) | null> {
+): Promise<PublicKeyword | null> {
+  if (snapshotId === null) return getRecentHotKeyword(keywordId);
   const rows = (await sql`
     SELECT k.*, s.updated_at_utc AS snapshot_updated_at_utc FROM keywords k
     JOIN snapshots s ON k.snapshot_id = s.snapshot_id
     WHERE k.keyword_id = ${keywordId}
-      AND (${snapshotId}::text IS NULL OR k.snapshot_id = ${snapshotId})
+      AND k.snapshot_id = ${snapshotId}
       AND s.pipeline_mode = 'realtime'
       AND COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed'
-    ORDER BY
-      (CASE WHEN k.summary_short IS NOT NULL AND k.summary_short != '' THEN 0 ELSE 1 END),
-      s.created_at DESC, k.snapshot_id DESC
     LIMIT 1
-  `) as (Keyword & { snapshot_updated_at_utc: string })[];
+  `) as PublicKeyword[];
   return rows[0] ?? null;
 }
 

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { NextRequest } from "next/server";
 import { postgresFixture } from "@/lib/db/pg-test-fixture";
 
-test("detail only recovers recent public top-ten rows for missing, unversioned IDs", async (t) => {
+test("unversioned detail follows the last valid summary and its sources without overriding explicit versions", async (t) => {
   const { db, batches } = await postgresFixture(t);
   const { GET } = await import("./[id]/route");
   const previous = process.env.RETENTION_KEYWORD_VIEW_DAYS;
@@ -25,6 +25,9 @@ test("detail only recovers recent public top-ten rows for missing, unversioned I
     VALUES
       ('old','expired','Old',1,'old','expired'),
       ('earlier','present','Original',2,'원문','early'),
+      ('earlier','marlin_4b','Marlin-4B',5,'이전 요약','first summary'),
+      ('latest','marlin_4b','Marlin-4B',15,'',''),
+      ('latest','grouped','Grouped',17,'현재 요약','current detail'),
       ('earlier','popular','Popular',1,'요약','summary'),
       ('earlier','low','Low',11,'low','low'),
       ('earlier','blank','Blank',3,'   ',''),
@@ -32,12 +35,15 @@ test("detail only recovers recent public top-ten rows for missing, unversioned I
       ('latest','present','Current',18,'',''),
       ('hidden','hidden','Hidden',3,'hidden','hidden'),
       ('different','other','Other',4,'other','other');
+    INSERT INTO sources (snapshot_id, keyword_id, type, title, url, domain, image_url) VALUES
+      ('earlier','marlin_4b','news','earlier','https://example.org/first','example.org','/first.png'),
+      ('latest','marlin_4b','news','latest','https://example.org/second','example.org','/second.png');
   `);
   const read = (id: string, suffix = "") => GET(
     new NextRequest("https://example.test/api/v1/keywords/" + id + "?lang=en" + suffix),
     { params: Promise.resolve({ id }) },
   );
-  const current = await (await read("present")).json();
+  const current = await (await read("present", "&snapshotId=latest")).json();
   assert.equal(current.snapshotId, "latest");
   assert.equal(current.rank, 18);
   assert.equal(current.summary, "");
@@ -50,6 +56,28 @@ test("detail only recovers recent public top-ten rows for missing, unversioned I
   assert.equal((await read("hidden", "&snapshotId=hidden")).status, 404);
   assert.equal((await read("other", "&snapshotId=different")).status, 404);
   assert.equal(batches.flat().filter(q => q.includes("k.rank BETWEEN")).length, 0);
+
+  const { getPublicKeywordForPage } = await import("@/lib/db/queries");
+  const web = await getPublicKeywordForPage("marlin_4b", null);
+  assert.equal(web?.snapshot_id, "earlier");
+  for (const lang of ["en", "ko"]) {
+    const request = new NextRequest("https://example.test/api/v1/keywords/marlin_4b?lang=" + lang);
+    const result = await GET(request, { params: Promise.resolve({ id: "marlin_4b" }) });
+    assert.match(result.headers.get("cache-control") ?? "", /no-store/);
+    const story = await result.json();
+    assert.equal(story.rank, 5);
+    assert.equal(story.snapshotId, web?.snapshot_id);
+    assert.equal(story.summary, lang === "ko" ? web?.summary_short : web?.summary_short_en);
+    assert.equal(story.sources[0].items[0].url, "https://example.org/first");
+  }
+  const fixed = await (await read("marlin_4b", "&snapshotId=latest")).json();
+  assert.equal(fixed.rank, 15);
+  assert.equal(fixed.summary, "");
+  assert.equal(fixed.sources[0].items[0].url, "https://example.org/second");
+  assert.equal((await (await read("grouped")).json()).summary, "current detail");
+  assert.equal((await read("present")).status, 404, "ID now denotes a different name");
+  assert.equal((await read("expired", "&snapshotId=old")).status, 200);
+  assert.equal(await getPublicKeywordForPage("expired", null), null);
 
   const recovered = await read("popular");
   assert.match(recovered.headers.get("cache-control") ?? "", /no-store/);
