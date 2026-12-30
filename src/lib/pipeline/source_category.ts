@@ -1,3 +1,4 @@
+import { projectInLead, summaryRepresentative, type SummaryEvidence } from "./representative_evidence";
 import { evaluateSourceQuality } from "@/lib/pipeline/source_quality";
 
 export type PrimaryType = "news" | "social" | "data";
@@ -238,9 +239,25 @@ export function pickPrimarySource<T extends SourceLike>(
 }
 
 /** 신규 발행과 재사용 모두 실제로 선택한 기사 유형을 저장한다. */
-export function resolveSnapshotSource<T extends SourceLike>(sources: T[], keyword: string) {
+export function resolveSnapshotSource<T extends SourceLike>(sources: T[], keyword: string, copy?: SummaryEvidence) {
   const preferredType = determinePrimaryType(sources);
-  const topSource = pickPrimarySource(sources, preferredType, keyword);
+  let topSource: T | undefined;
+  if (copy?.summaryKo || copy?.summaryEn) {
+    const eligible = sources.filter(source => {
+      if (!source.title?.trim() || !/^https?:\/\//i.test(source.url ?? "")) return false;
+      if (preferredType !== "social" && classifySourceCategory(source) === "social") return false;
+      const quality = evaluateSourceQuality({
+        keyword, title: source.title, snippet: source.snippet ?? "", url: source.url ?? "",
+        domain: source.domain ?? null, provider: source.provider, category: classifySourceCategory(source),
+      });
+      return !quality.reasons.includes("suspicious_domain") &&
+        (!quality.reasons.includes("missing_anchor") || projectInLead(source, copy));
+    });
+    const baseline = pickPrimarySource(eligible, preferredType, keyword);
+    topSource = summaryRepresentative(eligible, keyword, copy, baseline);
+  } else {
+    topSource = pickPrimarySource(sources, preferredType, keyword);
+  }
   return {
     primaryType: topSource ? classifySourceCategory(topSource) : preferredType,
     topSource,

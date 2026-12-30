@@ -743,7 +743,11 @@ async function reuseStoredTopic(
     localizationPrebatchMap
   );
   const localizedSources = await ensureLocalizedStoredSources([...stored.sources]);
-  const { primaryType, topSource } = resolveSnapshotSource(localizedSources, kw.keyword);
+  const { primaryType, topSource } = resolveSnapshotSource(localizedSources, kw.keyword, {
+    summaryKo: stored.keyword.summary_short,
+    summaryEn: stored.keyword.summary_short_en,
+    previousUrl: stored.keyword.top_source_url,
+  });
   recordDiagnostic("cache", "reused", {
     cacheSnapshotAgeHours: Math.max(0, Math.floor((Date.now() - stored.writtenAt.getTime()) / 3_600_000)),
   });
@@ -908,7 +912,7 @@ async function processKeyword(
     stored?.keyword.keyword_en,
     localizationPrebatchMap
   );
-  const { primaryType, topSource } = resolveSnapshotSource(allSources, kw.keyword);
+  const { primaryType, topSource } = resolveSnapshotSource(allSources, kw.keyword, written ?? undefined);
 
   // 소스 제목 번역 (배치). 이미 번역해 둔 제목은 다시 번역하지 않는다.
   const localizedByUrl = new Map(
