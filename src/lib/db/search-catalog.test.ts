@@ -115,3 +115,43 @@ test("catalog uses one deadline for the fallback and never fetches after expirat
   assert.equal(timeout.mock.calls.length, 1);
   assert.equal(timeout.mock.calls[0].arguments[0], 2500);
 });
+
+test("공유 별칭이 다른 제품 ID로 넘어가지 않고 과거 발행 링크와 표기는 유지된다", async t => {
+  const { db } = await postgresFixture(t);
+  const { readSearchCatalog } = await import("./search-catalog");
+  const { getRecentKeywordNames, searchKeywordsByText, getPublicKeywordForPage } = await import("./queries");
+  const { buildCanonicalIdIndex } = await import("../pipeline/keyword_identity");
+  const { parseTopicIdentity } = await import("../pipeline/topic_identity");
+  const enabled = process.env.SNAPSHOT_PUBLICATION_READS_ENABLED;
+  process.env.SNAPSHOT_PUBLICATION_READS_ENABLED = "1";
+  t.after(() => {
+    if (enabled === undefined) delete process.env.SNAPSHOT_PUBLICATION_READS_ENABLED;
+    else process.env.SNAPSHOT_PUBLICATION_READS_ENABLED = enabled;
+  });
+  await db.exec(`
+    INSERT INTO snapshots(snapshot_id, updated_at_utc, next_update_at_utc, publication_status)
+      VALUES ('published', NOW(), NOW(), 'completed'), ('pending', NOW(), NOW(), 'pending');
+    INSERT INTO keywords(snapshot_id, keyword_id, keyword, keyword_ko, keyword_en, rank)
+      VALUES ('published','cursor_api','Claude Fable 5.2','클로드 페이블 5.2','Claude Fable 5.2',3),
+             ('pending','draft','Draft','미발행','Draft',1);
+    INSERT INTO keyword_aliases(canonical_keyword_id, alias) VALUES
+      ('cursor_api','cursor'),('cursor_api','cursor api'),('cursor_api','cursor claude fable 5.1'),
+      ('cursor_api','claude fable'),('cursor_api','claudefable'),('claude_fable','claude fable');
+  `);
+  const history = await getRecentKeywordNames(90);
+  assert.equal(history.length, 1);
+  assert.equal(buildCanonicalIdIndex(history).get(parseTopicIdentity("Claude Fable 5.2").key), undefined);
+  assert.equal((await readSearchCatalog("cursor"))?.keyword, null);
+  assert.deepEqual(await searchKeywordsByText("cursor", "published"), []);
+  assert.equal((await readSearchCatalog("클로드"))?.keyword?.keyword_id, "cursor_api");
+  const original = await getPublicKeywordForPage("cursor_api", "published");
+  assert.equal(original?.keyword, "Claude Fable 5.2");
+  const current = await searchKeywordsByText("Claude Fable 5.2", "published");
+  assert.equal(current.length, 1);
+  assert.equal("registered_names" in current[0], false);
+  await db.exec(`UPDATE keywords SET keyword = 'Cursor API', keyword_en = 'Cursor API', keyword_ko = '커서 API'
+    WHERE snapshot_id = 'published'`);
+  assert.equal((await readSearchCatalog("Claude Fable"))?.keyword, null);
+  assert.deepEqual(await searchKeywordsByText("claudefable", "published"), []);
+  assert.equal((await readSearchCatalog("cursor"))?.keyword?.keyword, "Cursor API");
+});

@@ -1,5 +1,6 @@
 import { snapshotPublicationEnabled, snapshotPublicationReadsEnabled } from "@/lib/deferred-rollout";
 import { knownPublicationTime } from "@/lib/pipeline/source_publication_time";
+import { literalSearchPattern } from "@/lib/search-catalog";
 import { keywordViewLifecycleDays } from "@/lib/api/bounded_integer";
 import { sql } from "./client";
 import {
@@ -19,7 +20,7 @@ import type {
   YouTubeVideoType,
 } from "@/lib/youtube-video-type";
 import type { PipelineMode } from "@/lib/pipeline/mode";
-import { buildAliasLookupKeys, type KeywordNameRecord } from "@/lib/pipeline/keyword_identity";
+import { acceptsAliasMatch, buildAliasLookupKeys, type KeywordNameRecord } from "@/lib/pipeline/keyword_identity";
 import { loadKeywordSparklines, type KeywordDailyCount } from "./keyword-sparkline";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -1243,10 +1244,22 @@ export async function getRecentKeywordNames(
   days: number,
 ): Promise<KeywordNameRecord[]> {
   return (await sql`
-    SELECT keyword_id, keyword, MAX(created_at) AS last_seen_at
-    FROM keywords
-    WHERE created_at >= NOW() - make_interval(days => ${days}::int)
-    GROUP BY keyword_id, keyword
+    SELECT k.keyword_id, k.keyword, MAX(k.created_at) AS last_seen_at,
+      (
+        SELECT jsonb_agg(ka.alias)
+        FROM keyword_aliases ka
+        WHERE ka.canonical_keyword_id = k.keyword_id
+          AND EXISTS (
+            SELECT 1 FROM keyword_aliases owner
+            WHERE owner.canonical_keyword_id = replace(ka.alias, ' ', '_') AND owner.alias = ka.alias
+          )
+      ) AS registered_names
+    FROM keywords k
+    JOIN snapshots s ON s.snapshot_id = k.snapshot_id
+    WHERE k.created_at >= NOW() - make_interval(days => ${days}::int)
+      AND s.pipeline_mode = 'realtime'
+      AND COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed'
+    GROUP BY k.keyword_id, k.keyword
   `) as KeywordNameRecord[];
 }
 
@@ -1626,20 +1639,32 @@ export async function searchKeywordsByText(
   snapshotId: string,
   limit = 5,
 ): Promise<Keyword[]> {
-  const pattern = `%${query}%`;
-  return (await sql`
-    SELECT DISTINCT k.* FROM keywords k
-    LEFT JOIN keyword_aliases ka ON k.keyword_id = ka.canonical_keyword_id
+  const pattern = literalSearchPattern(query);
+  const rows = (await sql`
+    SELECT k.*,
+      (
+        SELECT jsonb_agg(ka.alias)
+        FROM keyword_aliases ka
+        WHERE ka.canonical_keyword_id = k.keyword_id
+          AND EXISTS (
+            SELECT 1 FROM keyword_aliases owner
+            WHERE owner.canonical_keyword_id = replace(ka.alias, ' ', '_') AND owner.alias = ka.alias
+          )
+      ) AS registered_names
+    FROM keywords k
     WHERE k.snapshot_id = ${snapshotId}
       AND (
-        k.keyword ILIKE ${pattern}
-        OR k.keyword_ko ILIKE ${pattern}
-        OR k.keyword_en ILIKE ${pattern}
-        OR ka.alias ILIKE ${pattern}
+        k.keyword ILIKE ${pattern} OR k.keyword_ko ILIKE ${pattern} OR k.keyword_en ILIKE ${pattern}
+        OR EXISTS (
+          SELECT 1 FROM keyword_aliases a
+          WHERE a.canonical_keyword_id = k.keyword_id AND a.alias ILIKE ${pattern}
+        )
       )
     ORDER BY k.rank ASC
-    LIMIT ${limit}
-  `) as Keyword[];
+    LIMIT ${Math.max(20, limit)}
+  `) as (Keyword & { registered_names: string[] | null })[];
+  return rows.filter(row => acceptsAliasMatch(row, query)).slice(0, limit)
+    .map(({ registered_names: _names, ...keyword }) => keyword);
 }
 
 /**

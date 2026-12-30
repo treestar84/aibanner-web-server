@@ -2,6 +2,7 @@ import { snapshotPublicationReadsEnabled } from "@/lib/deferred-rollout";
 import { buildManualKeywordId, filterActiveSnapshotKeywords } from "@/lib/manual-keywords";
 import { literalSearchPattern, type CatalogRecord } from "@/lib/search-catalog";
 import { sql } from "./client";
+import { acceptsAliasMatch } from "@/lib/pipeline/keyword_identity";
 import { normalizeStoredSourceDate, type Keyword, type Source } from "./queries";
 
 export async function readSearchCatalog(query: string): Promise<CatalogRecord | null> {
@@ -31,7 +32,17 @@ async function lookup(query: string, signal: AbortSignal): Promise<CatalogRecord
         ORDER BY s.created_at DESC
         LIMIT 1
       ), matches AS (
-        SELECT k.*, CASE WHEN lower(${query}::text) IN (lower(k.keyword), lower(k.keyword_ko), lower(k.keyword_en))
+        SELECT k.*,
+          (
+            SELECT jsonb_agg(ka.alias)
+            FROM keyword_aliases ka
+            WHERE ka.canonical_keyword_id = k.keyword_id
+              AND EXISTS (
+                SELECT 1 FROM keyword_aliases owner
+                WHERE owner.canonical_keyword_id = replace(ka.alias, ' ', '_') AND owner.alias = ka.alias
+              )
+          ) AS registered_names,
+          CASE WHEN lower(${query}::text) IN (lower(k.keyword), lower(k.keyword_ko), lower(k.keyword_en))
                          THEN 0 ELSE 1 END AS match_priority
         FROM keywords k JOIN latest USING (snapshot_id)
         WHERE k.keyword ILIKE ${pattern} OR k.keyword_ko ILIKE ${pattern} OR k.keyword_en ILIKE ${pattern}
@@ -59,15 +70,15 @@ async function lookup(query: string, signal: AbortSignal): Promise<CatalogRecord
   ], options);
   const first = rows[0];
   if (!first) return null;
-  const matches = (first.keywords ?? []) as Keyword[];
+  const matches = (first.keywords ?? []) as (Keyword & { registered_names?: string[] | null })[];
   const activeIds = new Set(activeManual.map(({ keyword }) => buildManualKeywordId("realtime", String(keyword))));
-  const keyword = filterActiveSnapshotKeywords(matches, activeIds)[0] ?? null;
+  const keyword = filterActiveSnapshotKeywords(matches, activeIds).find(k => acceptsAliasMatch(k, query)) ?? null;
   const snapshotId = String(first.snapshot_id);
   if (!keyword) return { snapshotId, keyword, sources: [] };
 
   let sources = (first.sources ?? []) as Source[];
   if (keyword !== matches[0]) {
-    // 만료된 수동 키워드를 건너뛴 경우에만 같은 회차의 실제 선택 항목을 따로 읽는다.
+    // 만료된 수동 키워드나 충돌한 별칭을 건너뛰면 실제 선택한 항목의 출처만 읽는다.
     signal.throwIfAborted();
     const [, selected] = await sql.transaction([
       sql`SET LOCAL statement_timeout = '750ms'`,
@@ -78,5 +89,6 @@ async function lookup(query: string, signal: AbortSignal): Promise<CatalogRecord
     ], options);
     sources = selected as Source[];
   }
-  return { snapshotId, keyword, sources: sources.map(normalizeStoredSourceDate) };
+  const { registered_names: _names, ...selectedKeyword } = keyword;
+  return { snapshotId, keyword: selectedKeyword, sources: sources.map(normalizeStoredSourceDate) };
 }

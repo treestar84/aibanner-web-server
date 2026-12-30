@@ -1,6 +1,6 @@
 import type { NormalizedKeyword } from "./keywords";
 import { buildKeywordId } from "./keyword_slug";
-import { parseTopicIdentity } from "./topic_identity";
+import { compareTopicIdentities, isFillerWord, isGenericWord, parseTopicIdentity } from "./topic_identity";
 
 /** 검색용 별칭(keyword_aliases)을 저장할 때 쓰는 표기 정리. */
 export function normalizeAliasKey(text: string): string {
@@ -17,11 +17,64 @@ export function buildAliasLookupKeys(text: string): string[] {
   return [...new Set([spaced, compact])].filter((key) => key.length >= 2);
 }
 
+/** Only use positive evidence of distinct products. Do not penalize translations,
+ * punctuation, acronyms, opaque legacy IDs, or versions of the same family. */
+function unrelatedProduct(left: string, right: string): boolean {
+  if (!/^[\x20-\x7e]+$/.test(left) || !/^[\x20-\x7e]+$/.test(right)) return false;
+  const a = parseTopicIdentity(left), b = parseTopicIdentity(right);
+  if ((a.vendor && a.vendor === b.vendor) || compareTopicIdentities(a, b) === "same") return false;
+  const meaningful = (w: string) => w.length >= 3 && !isGenericWord(w) && !isFillerWord(w);
+  const x = a.words.filter(meaningful), y = b.words.filter(meaningful);
+  if (!x.length || !y.length) return false;
+  return !x.some(w => y.some(v => v.includes(w) || w.includes(v)));
+}
+
+type RegisteredNames = {
+  readonly keyword_id: string;
+  readonly keyword: string;
+  readonly registered_names?: readonly string[] | null;
+};
+
+/** Both spellings must be documented by a matching ID in the alias registry.
+ * A historical alias alone or an opaque slug is not proof of a collision. */
+function registeredFamilies(row: RegisteredNames) {
+  const names = row.registered_names ?? [];
+  if (names.length < 2) return null;
+  const own = names.find(n => buildKeywordId(n) === row.keyword_id);
+  if (!own) return null;
+  const foreign = names.filter(n => n !== own && unrelatedProduct(n, own));
+  return foreign.length ? { own, foreign } : null;
+}
+
+function nameOrVariant(name: string, family: string): boolean {
+  const normalized = normalizeAliasKey(name);
+  return normalized === family || normalized.startsWith(family + " ");
+}
+
+/** Applies only to alias matches. Direct and localized names always stay searchable. */
+export function acceptsAliasMatch(
+  row: RegisteredNames & { keyword_ko?: string | null; keyword_en?: string | null },
+  query: string,
+): boolean {
+  const families = registeredFamilies(row);
+  if (!families) return true;
+  const { own, foreign } = families;
+  const q = compactAliasKey(query);
+  if ([row.keyword, row.keyword_ko, row.keyword_en].some(n => n && compactAliasKey(n).includes(q))) return true;
+  // An obsolete foreign alias must not surface the original product, or vice versa.
+  const wrong = foreign.some(n => nameOrVariant(row.keyword, n)) ? [own] : foreign;
+  return !wrong.some(n => {
+    const key = compactAliasKey(n);
+    return key.includes(q) || q.includes(key);
+  });
+}
+
 /** 과거 회차에 실제로 쓰인 이름과 그 이름표. */
 export interface KeywordNameRecord {
   readonly keyword_id: string;
   readonly keyword: string;
   readonly last_seen_at: string;
+  readonly registered_names?: readonly string[] | null;
 }
 
 /**
@@ -36,6 +89,8 @@ export function buildCanonicalIdIndex(
 ): ReadonlyMap<string, readonly string[]> {
   const byId = new Map<string, { founding: string | null; lastSeenByTopic: Map<string, number> }>();
   for (const record of records) {
+    // A historic, exact slug spelling can survive longer than its first snapshot.
+    if (registeredFamilies(record)?.foreign.some(name => nameOrVariant(record.keyword, name))) continue;
     const topic = parseTopicIdentity(record.keyword).key;
     const entry = byId.get(record.keyword_id) ?? { founding: null, lastSeenByTopic: new Map() };
     if (buildKeywordId(record.keyword) === record.keyword_id) entry.founding = topic;

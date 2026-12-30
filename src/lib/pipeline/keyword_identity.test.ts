@@ -130,3 +130,12 @@ test("이름표 말고 다른 값은 바꾸지 않는다", () => {
   assert.equal(remappedCount, 1);
   assert.deepEqual(resolved[0], { ...original, keywordId: "kw_history" });
 });
+
+test("이전 원래 이름이 만료된 경우에도 교차 등록된 다른 제품에는 ID를 빌려주지 않는다", () => {
+  const prior = seen("cursor_api", "Claude Fable 5.2");
+  const registered_names = ["cursor api", "claude fable"];
+  assert.deepEqual(resolveIds(["Claude Fable 5.2"], [{ ...prior, registered_names }]), ["claude_fable_5_2"]);
+  assert.deepEqual(resolveIds(["Claude Fable 5.2"], [{ ...prior, registered_names: ["cursor api"] }]), ["cursor_api"]);
+  assert.deepEqual(resolveIds(["Claude Fable 5.2"], [{ ...prior, registered_names: ["claude fable"] }]), ["cursor_api"]);
+  assert.deepEqual(resolveIds(["Cursor API"], [{ ...seen("cursor_api", "Cursor API"), registered_names }]), ["cursor_api"]);
+});
