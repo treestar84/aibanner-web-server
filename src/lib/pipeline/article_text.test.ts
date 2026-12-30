@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { extractArticleText, fetchArticleText } from "./article_text";
@@ -29,7 +30,12 @@ test("태그가 지나치게 깊게 겹친 페이지는 바로 포기한다", as
   const bytes = Buffer.from(page("<div>".repeat(300_000) + `<p>${PARAGRAPH} ${PARAGRAPH}</p>`));
   const fetchBytes = async () => ({ bytes, url: "https://example.com/a" }) as never;
   assert.equal(await fetchArticleText("https://example.com/a", 1_000, fetchBytes), null);
-  assert.equal(await extractOgImage("https://example.com/a", fetchBytes), "/images/default-thumbnail.png");
+  const fallback = await extractOgImage("https://example.com/a", fetchBytes);
+  assert.equal(fallback, "/images/default-thumbnail.png");
+  // Archived API responses and current SSR cards both depend on this public path.
+  const png = readFileSync(new URL("../../../public" + fallback, import.meta.url));
+  assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+  assert.ok(png.readUInt32BE(16) >= 64 && png.readUInt32BE(20) >= 48);
   assert.ok(Date.now() - startedAt < 3_000);
 });
 
