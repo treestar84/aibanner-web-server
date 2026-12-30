@@ -3,6 +3,7 @@ import { knownPublicationTime } from "@/lib/pipeline/source_publication_time";
 import { literalSearchPattern } from "@/lib/search-catalog";
 import { keywordViewLifecycleDays } from "@/lib/api/bounded_integer";
 import { sql } from "./client";
+import { expireNaverSources } from "./source-retention";
 import {
   buildExtendedManualKeywordWindow,
   buildManualKeywordId,
@@ -1472,18 +1473,7 @@ export async function deleteSourcesOlderThan(
   return rows.length;
 }
 
-export async function deleteNaverSourcesOlderThan(
-  naverDays: number,
-): Promise<number> {
-  const rows = (await sql`
-    DELETE FROM sources
-    WHERE provider = 'naver'
-      AND created_at < NOW() - (${naverDays} * INTERVAL '1 day')
-    RETURNING id
-  `) as { id: number }[];
-
-  return rows.length;
-}
+export { expireNaverSources as deleteNaverSourcesOlderThan };
 
 export async function deleteKeywordsOlderThan(
   detailedDays: number,
@@ -1607,7 +1597,7 @@ export async function applyRetentionPolicy(
   const deletedDailyStats =
     await deleteDailyKeywordStatsOlderThan(aggregateDays);
   const deletedSources = await deleteSourcesOlderThan(detailedDays);
-  const deletedNaverSources = await deleteNaverSourcesOlderThan(naverSourceDays);
+  const deletedNaverSources = await expireNaverSources(naverSourceDays);
   const deletedKeywords = await deleteKeywordsOlderThan(detailedDays);
   const deletedSnapshots = await deleteSnapshotsOlderThan(detailedDays);
   const deletedKeywordAliases = await deleteOrphanKeywordAliases();
