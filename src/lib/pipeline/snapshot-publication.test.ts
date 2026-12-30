@@ -125,7 +125,7 @@ test("회차 준비 실패 후 재시도하면 상세 10개·후보 20개와 성
   assert.equal(result.sourceHealth.find((s) => s.key === "reddit")?.status, "disabled");
   const youtube = result.sourceHealth.find((s) => s.key === "youtube");
   assert.deepEqual({ ...youtube }, {
-    key: "youtube", status: "partial", count: 0, partCount: 19, problemCount: 3,
+    key: "youtube", status: "partial", count: 0, partCount: 19, problemCount: 3, failures: { http_503: 3 },
   });
   assert.equal(await count("source_ingestion_state WHERE source_key IN ('realtime:hn', 'realtime:reddit')"), 0);
   assert.equal(await count("source_ingestion_state WHERE source_key='realtime:rss' AND last_item_count=22"), 1);

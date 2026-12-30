@@ -83,3 +83,19 @@ test("응답 크기 초과와 전체 채널 실패는 새 글 없음으로 처�
   global.fetch = async () => new Response("x", { headers: { "content-length": "5000000" } });
   await assert.rejects(collectYoutubeItems(), /parts failed.*exceeds limit/);
 });
+
+test("일부 채널 장애 뒤엔 그 채널의 마지막 성공 구간만 넓히며 추가 요청을 보내지 않는다", async (t) => {
+  const original = global.fetch;
+  t.after(() => { global.fetch = original; });
+  let reads = 0;
+  global.fetch = async input => {
+    reads++;
+    const id = channelId(input);
+    return feed(id, video(id, id === GITHUB ? "abc12345678" : "xyz12345678", Date.now() - 30 * 3_600_000));
+  };
+  const report = await collectYoutubeItems(24, id => id === GITHUB ? 36 : 24);
+  assert.equal(reads, YOUTUBE_CHANNELS.length);
+  assert.equal(report.items.length, 1);
+  assert.equal(report.items[0].link, "https://www.youtube.com/watch?v=abc12345678");
+  assert.equal(report.successfulChannels?.filter(row => row.count === 0).length, YOUTUBE_CHANNELS.length - 1);
+});

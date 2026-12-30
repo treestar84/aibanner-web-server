@@ -4,7 +4,7 @@ import test from "node:test";
 import type { RssItem } from "./rss";
 import { collectRssItems } from "./rss";
 import { collectRedditItems } from "./reddit_source";
-import { canAdvanceWindow, collectParts, sourceOutcome, SourceDisabledError, statusOf } from "./source_report";
+import { canAdvanceWindow, collectParts, sourceFailureCounts, sourceOutcome, SourceDisabledError, statusOf } from "./source_report";
 
 const item = (link: string) => ({ link, title: link }) as RssItem;
 const ok = (name: string, ...links: string[]) => ({ name, collect: async () => links.map(item) });
@@ -122,4 +122,12 @@ test("수집 진단은 정상 무소식, 정책 제외, 빈 문서, 장애를 �
   assert.deepEqual(report.successfulChannels?.map(c => c.channelId).sort(), ["quiet", "stable"]);
   assert.equal(report.successfulChannels?.find(c => c.channelId === "quiet")?.count, 0);
   assert.equal(report.successfulChannels?.find(c => c.channelId === "stable")?.latest, "2026-12-25T02:00:00.000Z");
+});
+
+test("retained diagnostics contain only bounded failure counts", () => {
+  assert.deepEqual(sourceFailureCounts([
+    "KORAIA page HTTP 403", "KORAIA API timeout", "HTTP 503", "HTTP 503",
+    "secret URL https://example.org/x", "channel ID mismatch",
+  ]), { page_http_403: 1, api_timeout: 1, http_503: 2, other: 1, invalid_response: 1 });
+  assert.equal(sourceFailureCounts([]), undefined);
 });

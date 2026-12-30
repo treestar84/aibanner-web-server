@@ -45,7 +45,20 @@ export async function collectKoraiaItems(
   now = new Date()
 ): Promise<RssItem[]> {
   const cutoff = new Date(now.getTime() - windowHours * 3_600_000);
-  const page = await fetcher(PAGE_URL, { maxBytes: 128 * 1024, timeoutMs: 8000, contentTypes: ["text/html"] });
+  const read = async (stage: "page" | "API", ...args: Parameters<typeof fetcher>) => {
+    try {
+      return await fetcher(...args);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      const http = /\bHTTP [45]\d\d\b/.exec(message);
+      const failure = http?.[0] ?? (/abort|timeout|timed out/i.test(message) ? "timeout"
+        : /content type|exceeds limit/i.test(message) ? "invalid response" : "network");
+      const issue = new Error(`KORAIA ${stage} ${failure}`);
+      if (failure === "timeout") issue.name = "TimeoutError";
+      throw issue;
+    }
+  };
+  const page = await read("page", PAGE_URL, { maxBytes: 128 * 1024, timeoutMs: 8000, contentTypes: ["text/html"] });
   const html = page.bytes.toString("utf8");
   const origin = html.match(/SUPABASE_URL\s*=\s*['"]([^'"]+)['"]/)?.[1];
   const key = html.match(/SUPABASE_ANON_KEY\s*=\s*['"](sb_publishable_[A-Za-z0-9_-]+)['"]/)?.[1];
@@ -57,11 +70,14 @@ export async function collectKoraiaItems(
     created_at: `gte.${cutoff.toISOString()}`,
     limit: String(MAX_ITEMS),
   }).toString();
-  const response = await fetcher(endpoint.href, {
+  const response = await read("API", endpoint.href, {
     headers: { apikey: key }, maxBytes: 1024 * 1024, timeoutMs: 8000,
     contentTypes: ["application/json"],
   });
-  const items = parseKoraiaItems(JSON.parse(response.bytes.toString("utf8")), cutoff, now);
+  let data: unknown;
+  try { data = JSON.parse(response.bytes.toString("utf8")); }
+  catch { throw new SyntaxError("KORAIA API invalid JSON"); }
+  const items = parseKoraiaItems(data, cutoff, now);
   console.log(`[koraia] Collected ${items.length} keyword-boost items (cap=${MAX_ITEMS})`);
   return items;
 }

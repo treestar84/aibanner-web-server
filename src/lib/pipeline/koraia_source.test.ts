@@ -64,3 +64,15 @@ test("KORAIA fails closed on changed endpoint, private keys, HTTP and invalid JS
   }, now), SyntaxError);
   assert.equal(calls, 2);
 });
+
+test("KORAIA timeout identifies the failed stage without exposing payloads or adding retries", async () => {
+  let reads = 0;
+  await assert.rejects(collectKoraiaItems(24, async url => {
+    if (++reads === 1) {
+      const html = "SUPABASE_URL='https://kydkwdwtsqsjxasirxoi.supabase.co'; SUPABASE_ANON_KEY='sb_publishable_test'";
+      return { url, contentType: "text/html", bytes: Buffer.from(html) };
+    }
+    throw new Error("timeout at https://example.test/secret-path");
+  }), { name: "TimeoutError", message: "KORAIA API timeout" });
+  assert.equal(reads, 2);
+});

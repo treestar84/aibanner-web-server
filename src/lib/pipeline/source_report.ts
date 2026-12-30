@@ -16,6 +16,33 @@ export interface SourceProblem {
   readonly reason: string;
 }
 
+export class AllPartsFailed extends Error {
+  constructor(readonly problems: readonly SourceProblem[]) {
+    super(`all ${problems.length} parts failed (${formatProblems(problems)})`);
+  }
+}
+
+/** Store only a closed set of reason codes, never exception text or URLs. */
+export function sourceFailureCounts(reasons: readonly string[]): Record<string, number> | undefined {
+  if (!reasons.length) return undefined;
+  const counts: Record<string, number> = {};
+  for (const reason of reasons) {
+    const status = /\bHTTP ([45]\d\d)\b/i.exec(reason);
+    let code = "other";
+    if (status) code = "http_" + status[1];
+    else if (/timeout|timed out|aborted/i.test(reason)) code = "timeout";
+    else if (/configuration changed/i.test(reason)) code = "configuration";
+    else if (/empty .*document/i.test(reason)) code = "empty_document";
+    else if (/exceeds limit/i.test(reason)) code = "size_limit";
+    else if (/mismatch|invalid|content type|json|xml|no valid/i.test(reason)) code = "invalid_response";
+    else if (/network|fetch failed|socket|ECONN|ENOTFOUND/i.test(reason)) code = "network";
+    if (reason.startsWith("KORAIA page ")) code = "page_" + code;
+    if (reason.startsWith("KORAIA API ")) code = "api_" + code;
+    counts[code] = (counts[code] ?? 0) + 1;
+  }
+  return counts;
+}
+
 export interface SourceReport {
   readonly items: RssItem[];
   readonly partCount: number;
@@ -55,6 +82,7 @@ export async function collectParts(
 ): Promise<SourceReport> {
   const successful = new Map<string, { channelId: string; count: number; latest: string | null }>();
   const collect = async (part: SourcePart) => {
+    const started = Date.now();
     const sample: SourceSample = {};
     let accepted: RssItem[] | undefined;
     try {
@@ -71,7 +99,7 @@ export async function collectParts(
       throw err;
     } finally {
       if (part.healthKey) console.info("[source-part]", JSON.stringify({
-        source: part.healthKey, ...sample, accepted: accepted?.length ?? 0,
+        source: part.healthKey, ...sample, durationMs: Date.now() - started, accepted: accepted?.length ?? 0,
         state: sourceOutcome(sample, accepted?.length ?? 0, !accepted),
         ...(accepted && { successAt: new Date().toISOString() }),
       }));
@@ -95,7 +123,7 @@ export async function collectParts(
       : []
   );
   if (parts.length > 0 && problems.length === parts.length) {
-    throw new Error(`all ${parts.length} parts failed (${formatProblems(problems)})`);
+    throw new AllPartsFailed(problems);
   }
 
   const seen = new Set<string>();

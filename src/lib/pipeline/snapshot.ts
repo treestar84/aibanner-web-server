@@ -9,7 +9,9 @@ import { collectProductHuntTopItems } from "./product_hunt_top_source";
 import { collectRedditItems } from "./reddit_source";
 import { collectProviderChangelogItems } from "./provider_changelogs_source";
 import {
+  AllPartsFailed,
   canAdvanceWindow,
+  sourceFailureCounts,
   describeError,
   formatProblems,
   SourceDisabledError,
@@ -186,10 +188,15 @@ interface PipelineRuntimeProfile {
   detailedKeywordLimit: number;
 }
 
-interface SourcePlan {
+type SourcePlan = {
   key: string;
+  perChannel?: false;
   collect: (windowHours: number) => Promise<RssItem[] | SourceReport>;
-}
+} | {
+  key: "youtube";
+  perChannel: true;
+  collect: typeof collectYoutubeItems;
+};
 
 /** 같은 글이 여러 소스에 있으면 앞에 적힌 소스의 것을 쓴다. 공식·큐레이션 소스를 위에 둔다. */
 const SOURCE_PLANS: SourcePlan[] = [
@@ -200,7 +207,7 @@ const SOURCE_PLANS: SourcePlan[] = [
   { key: "changelog", collect: collectProviderChangelogItems },
   { key: "openrouter", collect: collectOpenRouterItems },
   { key: "huggingface", collect: collectHuggingFaceItems },
-  { key: "youtube", collect: collectYoutubeItems },
+  { key: "youtube", collect: collectYoutubeItems, perChannel: true },
   { key: "techmeme", collect: collectTechmemeItems },
   { key: "hn", collect: collectHnItems },
   { key: "github", collect: collectGithubItems },
@@ -328,13 +335,13 @@ function parseUtcMillis(value: string | null | undefined): number | null {
 
 function resolveIncrementalWindowHours(
   sourceWindow: SourceWindowProfile,
-  state: SourceIngestionState | undefined
+  state: SourceIngestionState | undefined,
+  nowMs: number,
 ): number {
   if (!state?.last_success_at_utc) {
     return sourceWindow.fallbackHours;
   }
 
-  const nowMs = Date.now();
   const lastSuccessMs = parseUtcMillis(state.last_success_at_utc);
   if (lastSuccessMs === null || lastSuccessMs >= nowMs) {
     return sourceWindow.fallbackHours;
@@ -369,6 +376,7 @@ interface SourceResult {
   readonly status: SourceStatus;
   readonly partCount?: number;
   readonly problemCount?: number;
+  readonly failures?: Record<string, number>;
   readonly checkpoints?: readonly SourceCheckpoint[];
   readonly items: readonly RssItem[];
   /** 실패하거나 꺼진 까닭. 서버 로그에만 쓴다. */
@@ -384,11 +392,19 @@ async function collectWithIncrementalWindow(
   const stateKey = `${profile.mode}:${plan.key}`;
   const windowHours = resolveIncrementalWindowHours(
     profile.sourceWindow,
-    stateMap.get(stateKey)
+    stateMap.get(stateKey),
+    diagnosticStarted,
   );
 
+  const channelHours = (id: string) => {
+    const previous = stateMap.get(`${stateKey}:${id}`);
+    return previous ? resolveIncrementalWindowHours(profile.sourceWindow, previous, diagnosticStarted) : windowHours;
+  };
+
   try {
-    const collected = await plan.collect(windowHours);
+    const collected = plan.perChannel
+      ? await plan.collect(windowHours, channelHours)
+      : await plan.collect(windowHours);
     const report = validateCollectedItems(Array.isArray(collected)
       ? { items: collected, partCount: 1, problems: [] }
       : collected);
@@ -412,6 +428,7 @@ async function collectWithIncrementalWindow(
       status,
       partCount: report.partCount,
       problemCount: report.problems.length,
+      failures: sourceFailureCounts(report.problems.map(p => p.reason)),
       checkpoints: [
         ...(checkpoint ? [checkpoint] : []),
         ...(report.successfulChannels ?? []).map(channel => ({
@@ -419,7 +436,7 @@ async function collectWithIncrementalWindow(
           last_success_at_utc: new Date(diagnosticStarted).toISOString(),
           last_published_at_utc: channel.latest,
           last_item_count: channel.count,
-          last_window_hours: windowHours,
+          last_window_hours: plan.perChannel ? channelHours(channel.channelId) : windowHours,
         })),
       ],
       items: report.items,
@@ -433,7 +450,13 @@ async function collectWithIncrementalWindow(
     recordDiagnostic(`ingestion_${plan.key}`, disabled ? "disabled" : diagnosticFailure(err), {
       durationMs: Date.now() - diagnosticStarted,
     });
-    return { key: plan.key, status: disabled ? "disabled" : "failed", items: [], detail: describeError(err) };
+    const detail = describeError(err);
+    const parts = err instanceof AllPartsFailed ? err.problems : undefined;
+    return {
+      key: plan.key, status: disabled ? "disabled" : "failed", items: [], detail,
+      partCount: parts?.length, problemCount: parts?.length,
+      failures: disabled ? undefined : sourceFailureCounts(parts?.map(p => p.reason) ?? [detail]),
+    };
   }
 }
 
@@ -1115,7 +1138,7 @@ async function runSnapshotPipelineInternal(
   incompleteDetails: number;
   missedSlots: number;
   searchHealth: SearchHealth;
-  sourceHealth: (Pick<SourceResult, "key" | "status" | "partCount" | "problemCount"> & { count: number })[];
+  sourceHealth: (Pick<SourceResult, "key" | "status" | "partCount" | "problemCount" | "failures"> & { count: number })[];
   mode: PipelineMode;
 }> {
   const mode: PipelineMode = "realtime";
@@ -1455,8 +1478,8 @@ async function runSnapshotPipelineInternal(
     snapshotId, keywordCount, reusedCount, mode,
     totalCount: entries.length, candidateCount, incompleteDetails, missedSlots,
     searchHealth: searchHealth(),
-    sourceHealth: sourceResults.map(({ key, status, items, partCount, problemCount }) => ({
-      key, status, count: items.length, partCount, problemCount,
+    sourceHealth: sourceResults.map(({ key, status, items, partCount, problemCount, failures }) => ({
+      key, status, count: items.length, partCount, problemCount, ...(failures && { failures }),
     })),
   };
 }
