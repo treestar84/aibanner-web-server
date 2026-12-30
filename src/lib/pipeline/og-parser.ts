@@ -3,7 +3,7 @@ import type { Element } from "domhandler";
 import { mapWithConcurrency } from "./concurrency";
 import { knownPublicationTime } from "./source_publication_time";
 import { safeFetchBytes, publicHttpUrl } from "../safe-fetch";
-import { findOutermost, parseHtml } from "./html_page";
+import { findOutermost, parseHtml, readText } from "./html_page";
 import { recordDiagnostic, diagnosticFailure, type DiagnosticOutcome } from "./diagnostics";
 
 const DEFAULT_IMAGE = "/images/default-thumbnail.png";
@@ -17,24 +17,68 @@ interface ArticleMetadata {
 const dateTime = z.iso.datetime({ offset: true });
 const publicationKeys = new Set(["article:published_time", "published_time", "datepublished"]);
 
+function pageIdentity(raw: string): string | null {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    return url.host.replace(/^www\./, "") + url.pathname.replace(/\/$/, "") + url.search;
+  } catch {
+    return null;
+  }
+}
+
+function object(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Only head-level schema.org article nodes that explicitly identify this page.
+ * Do not follow URLs, nested recommendations, modified dates or list items. */
+function articleDates(script: Element, page: string): string[] {
+  if (script.attribs.type?.trim().toLowerCase() !== "application/ld+json" || script.attribs.src) return [];
+  const text = readText(script, () => false);
+  if (text.length > 128 * 1024) return [];
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  const dates: string[] = [];
+  const roots: unknown[] = Array.isArray(data) ? data : [data];
+  for (const root of roots.slice(0, 32)) {
+    if (!object(root) || typeof root["@context"] !== "string" || !/^https?:\/\/schema\.org\/?$/.test(root["@context"])) continue;
+    const nodes: unknown[] = Array.isArray(root["@graph"]) ? root["@graph"] : [root];
+    for (const node of nodes.slice(0, 64)) {
+      if (!object(node) || typeof node.datePublished !== "string") continue;
+      const types = Array.isArray(node["@type"]) ? node["@type"] : [node["@type"]];
+      if (!types.some(type => ["Article", "NewsArticle", "BlogPosting", "TechArticle"].includes(type))) continue;
+      const main = node.mainEntityOfPage;
+      const refs: unknown[] = [node.url, object(main) ? main["@id"] : main].filter(ref => ref != null);
+      if (!refs.length) refs.push(node["@id"]);
+      if (refs.every(ref => typeof ref === "string" && pageIdentity(ref) === page)) dates.push(node.datePublished);
+    }
+  }
+  return dates;
+}
+
 /** 원문 자체의 발행 시각만 사용한다. 수정일, 본문 속 다른 글, 로그인 리디렉션은 제외한다. */
 function publicationTime(tags: Element[], requested: string, resolved: string): string | null {
-  const identity = (raw: string) => {
-    const url = new URL(raw);
-    return url.host.replace(/^www\./, "") + url.pathname.replace(/\/$/, "") + url.search;
-  };
-  if (identity(requested) !== identity(resolved)) return null;
+  const page = pageIdentity(resolved);
+  if (!page || pageIdentity(requested) !== page) return null;
   const times = new Set<string>();
   for (const tag of tags) {
     const parent = tag.parent;
-    if (tag.name !== "meta" || !parent || !("name" in parent) || parent.name !== "head") continue;
+    if (!parent || !("name" in parent) || parent.name !== "head") continue;
     const key = tag.attribs.property ?? tag.attribs.name ?? tag.attribs.itemprop;
-    if (!key || !publicationKeys.has(key.trim().toLowerCase())) continue;
-    const value = tag.attribs.content?.trim().replace(/([+-]\d{2})(\d{2})$/, "$1:$2");
-    if (!value || !dateTime.safeParse(value).success) continue;
-    const time = knownPublicationTime(value);
-    if (!time) return null;
-    times.add(time);
+    const dates = tag.name === "script" ? articleDates(tag, page)
+      : tag.name === "meta" && key && publicationKeys.has(key.trim().toLowerCase()) ? [tag.attribs.content] : [];
+    for (const date of dates) {
+      const value = date?.trim().replace(/([+-]\d{2})(\d{2})$/, "$1:$2");
+      if (!value || !dateTime.safeParse(value).success) continue;
+      const time = knownPublicationTime(value);
+      if (!time) return null;
+      times.add(time);
+    }
   }
   return times.size === 1 ? [...times][0] : null;
 }
@@ -55,7 +99,7 @@ export async function extractArticleMetadata(url: string, fetchBytes = safeFetch
       },
     });
     const html = result.bytes.toString("utf8");
-    const tags = findOutermost(parseHtml(html), ({ name }) => name === "meta" || name === "link");
+    const tags = findOutermost(parseHtml(html), ({ name }) => name === "meta" || name === "link" || name === "script");
     publishedAt = publicationTime(tags, url, result.url);
     url = result.url;
     // 상대 경로는 리다이렉트가 끝난 문서 기준으로 해석하고, 첫 번째 유효한 후보를 고른다.

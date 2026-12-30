@@ -115,3 +115,16 @@ test("네이버 출처 만료 시 같은 회차의 유효한 원문만 연결하
     ["https://example.com/5", "Model 5 official", "발표", "Release", "example.com", "fresh.png"],
   ]);
 });
+
+test("source date report matches the rows persisted after deduplication and validation", async (t) => {
+  const { db } = await postgresFixture(t);
+  const { persistSnapshot } = await import("./queries");
+  const row = entry(1);
+  const dated = { ...row.sources[0], published_at_utc: "2021-12-21T01:20:09Z" };
+  row.sources.push(dated, { ...dated, url: dated.url + "/unknown", provider: "tavily", published_at_utc: "2021-12-21" });
+  const result = await persistSnapshot(snapshot, [row], [], [candidate(row)]);
+  assert.deepEqual(result.byProvider.origin, { total: 1, missing: 0 });
+  assert.deepEqual(result.byProvider.tavily, { total: 1, missing: 1 });
+  const counts = await db.query("SELECT count(*)::int AS total, count(*) FILTER (WHERE published_at_utc IS NULL)::int AS missing FROM sources");
+  assert.deepEqual(counts.rows[0], { total: result.total, missing: result.missing });
+});

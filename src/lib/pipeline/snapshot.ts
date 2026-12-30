@@ -1138,6 +1138,7 @@ async function runSnapshotPipelineInternal(
   incompleteDetails: number;
   missedSlots: number;
   searchHealth: SearchHealth;
+  sourceDates: Awaited<ReturnType<typeof persistSnapshot>>;
   sourceHealth: (Pick<SourceResult, "key" | "status" | "partCount" | "problemCount" | "failures"> & { count: number })[];
   mode: PipelineMode;
 }> {
@@ -1457,7 +1458,7 @@ async function runSnapshotPipelineInternal(
       meta: policyMetaByKeywordId.get(item.keyword.keywordId) ?? null,
     }),
   }));
-  await persistSnapshot({
+  const sourceDates = await persistSnapshot({
     snapshot_id: snapshotId,
     pipeline_mode: mode,
     updated_at_utc: publishedAt.toISOString(),
@@ -1477,7 +1478,7 @@ async function runSnapshotPipelineInternal(
   return {
     snapshotId, keywordCount, reusedCount, mode,
     totalCount: entries.length, candidateCount, incompleteDetails, missedSlots,
-    searchHealth: searchHealth(),
+    searchHealth: searchHealth(), sourceDates,
     sourceHealth: sourceResults.map(({ key, status, items, partCount, problemCount, failures }) => ({
       key, status, count: items.length, partCount, problemCount, ...(failures && { failures }),
     })),

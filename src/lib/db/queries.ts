@@ -1,5 +1,5 @@
 import { snapshotPublicationEnabled, snapshotPublicationReadsEnabled } from "@/lib/deferred-rollout";
-import { knownPublicationTime } from "@/lib/pipeline/source_publication_time";
+import { knownPublicationTime, publicationDateHealth } from "@/lib/pipeline/source_publication_time";
 import { literalSearchPattern } from "@/lib/search-catalog";
 import { keywordViewLifecycleDays } from "@/lib/api/bounded_integer";
 import { sql } from "./client";
@@ -975,7 +975,7 @@ export async function persistSnapshot(
   checkpoints: readonly SourceCheckpoint[],
   candidates: readonly Omit<SnapshotCandidate, "snapshot_id">[],
   run?: import("./pipeline-guards").RunSlot,
-): Promise<void> {
+): Promise<ReturnType<typeof publicationDateHealth>> {
   const snapshotId = snapshot.snapshot_id;
   const expectedCount = entries.length;
   const keywords = entries.map(({ keyword }) => keyword);
@@ -998,6 +998,7 @@ export async function persistSnapshot(
       published_at_utc: knownPublicationTime(source.published_at_utc),
     }));
   });
+  const dateHealth = publicationDateHealth(sources);
   const guarded = snapshotPublicationEnabled();
   const queries = [
     guarded
@@ -1065,6 +1066,7 @@ export async function persistSnapshot(
   queries.push(writeKeywordDailyStats(0));
   const results = await sql.transaction(queries, { isolationLevel: "ReadCommitted" });
   if (guarded && results.at(run ? -3 : -2)?.length !== 1) throw new Error("Snapshot completion count mismatch");
+  return dateHealth;
 }
 
 // ─── Keyword queries ──────────────────────────────────────────────────────────

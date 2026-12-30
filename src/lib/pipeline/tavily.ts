@@ -21,6 +21,7 @@ import { filterByEventRelevance } from "./event_relevance_gate";
 import { AI_EXCERPT_MAX_CHARS, SNIPPET_MAX_CHARS } from "./snippet_policy";
 import { exaSearch, isExaEnabled } from "./exa_source";
 import { recordDiagnostic } from "./diagnostics";
+import { knownPublicationTime } from "./source_publication_time";
 import { FULL_SEARCH, type SearchPlan } from "./search_budget";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -107,7 +108,7 @@ async function fetchByQuery(request: SearchRequest, pool: TavilyPool | undefined
     snippet: (result.content ?? "").slice(0, SNIPPET_MAX_CHARS),
     excerpt: (result.content ?? "").slice(0, AI_EXCERPT_MAX_CHARS),
     imageUrl: null,
-    publishedAt: result.publishedDate ?? null,
+    publishedAt: knownPublicationTime(result.publishedDate ?? null),
     type: request.typeHint,
     provider,
   });

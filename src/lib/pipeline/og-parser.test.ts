@@ -46,3 +46,35 @@ test("정확한 발행일만 사용한다. 서로 다른 시간대의 같은 시
     assert.equal((await extractArticleMetadata(url, document(meta(at), final))).publishedAt, null);
   }
 });
+
+test("이미 읽은 문서와 일치하는 JSON-LD 기사에 한해 발행시각을 보완한다", async () => {
+  const json = (node: object) => '<script type="application/ld+json">' +
+    JSON.stringify({ "@context": "https://schema.org", ...node }) + "</script>";
+  const article = { "@type": "NewsArticle", url, datePublished: at };
+  for (const head of [
+    json(article),
+    json({ "@graph": [{ ...article, url: "https://example.org/unrelated", datePublished: "2020-01-01T01:00:00Z" },
+      { "@type": ["Article", "BlogPosting"], mainEntityOfPage: { "@id": url }, datePublished: at }] }),
+    meta(at) + json({ ...article, datePublished: "2021-12-21T10:20:09+09:00" }),
+    json({ "@type": "TechArticle", "@id": url + "#article", datePublished: at }),
+  ]) {
+    assert.equal((await extractArticleMetadata(url, document(head))).publishedAt, at);
+  }
+  for (const head of [
+    json({ ...article, url: "https://example.org/unrelated" }),
+    json({ ...article, mainEntityOfPage: url + "?id=1" }),
+    json({ ...article, url: undefined }),
+    json({ ...article, "@type": "WebPage" }),
+    json({ ...article, "@context": "https://other.org" }),
+    json({ ...article, datePublished: "2021-12-21" }),
+    json({ ...article, datePublished: undefined, dateModified: at }),
+    json({ ...article, datePublished: "2099-01-01T00:00:00Z" }),
+    json({ ...article, datePublished: "2021-12-22T01:20:09Z" }) + meta(at),
+    json({ "@type": "ItemList", itemListElement: [article] }),
+    '</head><body>' + json(article), '<script type="application/ld+json">{</script>',
+    json({ ...article, text: "a".repeat(131072) }),
+  ]) {
+    assert.equal((await extractArticleMetadata(url, document(head))).publishedAt, null);
+  }
+  assert.equal((await extractArticleMetadata(url, document(json(article), url + "/login"))).publishedAt, null);
+});
