@@ -2,8 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   getActiveManualKeywordIds,
   getLatestSnapshotWithKeywords,
-  getTopKeywords,
+  getTopKeywordsWithEvidence,
 } from "@/lib/db/queries";
+import { evidenceId } from "@/lib/api/evidence_id";
 import { normalizePrimaryType } from "@/lib/pipeline/source_category";
 import { buildSnsDeeplinks } from "@/lib/pipeline/sns_deeplinks";
 import { parsePipelineMode } from "@/lib/pipeline/mode";
@@ -37,7 +38,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const keywords = await getTopKeywords(
+    const keywords = await getTopKeywordsWithEvidence(
       snapshot.snapshot_id,
       Math.max(limit * 4, 100)
     );
@@ -81,6 +82,7 @@ export async function GET(req: NextRequest) {
           engagement: kw.score_engagement ?? 0,
           internal: kw.score_internal,
         },
+        evidenceId: evidenceId(kw.evidence_urls),
         summaryShort: lang === "en" ? kw.summary_short_en || kw.summary_short : kw.summary_short,
         topSource: kw.top_source_url
           ? {

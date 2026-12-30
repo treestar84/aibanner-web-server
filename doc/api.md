@@ -60,6 +60,8 @@
 
 ### 3.2 `GET /api/v1/trends/top`
 
+`items[].evidenceId`는 해당 회차에 저장된 원문 URL 집합의 식별값입니다. 중복, 순서, 추적 매개변수와 대표 링크 선택을 제외한 뒤 계산합니다. 유효한 원문이 없으면 생략합니다. 앱은 이 값과 키워드 ID로 읽음 상태를 유지하며, 이전 응답에는 기존 대표 URL 기준을 사용합니다.
+
 최신 스냅샷의 랭킹 키워드 목록을 반환합니다. 응답의 `minSupportedVersion`(semver, env `VIBENOW_MIN_SUPPORTED_VERSION`, 기본 `1.0.0`)은 Flutter 클라이언트의 강제 업데이트 게이트에 사용됩니다.
 
 쿼리 파라미터:

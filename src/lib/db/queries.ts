@@ -1079,6 +1079,21 @@ export async function getTopKeywords(
   `) as Keyword[];
 }
 
+/** Only the app's ranking response needs the evidence set. One indexed read, no external requests. */
+export async function getTopKeywordsWithEvidence(
+  snapshotId: string, limit: number,
+): Promise<(Keyword & { evidence_urls: string[] })[]> {
+  return (await sql`
+    SELECT k.*, (
+      SELECT COALESCE(json_agg(s.url), '[]'::json) FROM sources s
+      WHERE s.snapshot_id = k.snapshot_id AND s.keyword_id = k.keyword_id
+    ) AS evidence_urls
+    FROM keywords k
+    WHERE k.snapshot_id = ${snapshotId}
+    ORDER BY k.rank ASC LIMIT ${limit}
+  `) as (Keyword & { evidence_urls: string[] })[];
+}
+
 export async function getHotKeywords(
   lifecycleDays: number,
   limit = 10,
