@@ -56,8 +56,9 @@ export default async function TrendsPage() {
   const keywords = ranked.some((kw) => isManualKeywordId(kw.keyword_id))
     ? filterActiveSnapshotKeywords(ranked, await getActiveManualKeywordIds(snapshot.pipeline_mode))
     : ranked;
-  const freshness = buildFreshness(snapshot.updated_at_utc, snapshot.next_update_at_utc);
+  const freshness = buildFreshness(snapshot.updated_at_utc, snapshot.next_update_at_utc, new Date(), snapshot.publication_times);
   const nextLabel = freshness.scheduleStatus === "delayed" ? "다음 업데이트가 늦어지고 있습니다."
+    : freshness.scheduleStatus === "incomplete" ? `오늘 예정된 발행 중 ${freshness.coverage?.missed}회가 누락됐습니다.`
     : freshness.overdueSec === null ? ""
     : freshness.overdueSec > 0 ? "새 소식을 준비하고 있습니다."
     : "다음 업데이트 예정 " + formatKST(snapshot.next_update_at_utc) + " KST";

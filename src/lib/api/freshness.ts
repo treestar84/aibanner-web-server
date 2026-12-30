@@ -1,8 +1,37 @@
 import type { PipelineMode } from "@/lib/pipeline/mode";
 
+import { resolveScheduleUtc, scheduleUtcToKstStrings } from "@/lib/pipeline/schedule";
+
 const GRACE_SECONDS = 15 * 60;
 
-export function buildFreshness(updatedAtUtc: string, nextUpdateAtUtc: string | undefined, now = new Date()) {
+/** Count each KST window once. Late runs merged into a later edition
+ * cannot fill a past window. The open window remains pending until it closes. */
+export function publicationCoverage(times: readonly string[], now: Date, schedule = resolveScheduleUtc()) {
+  const date = new Date(+now + 9 * 3_600_000).toISOString().slice(0, 10);
+  const planned = scheduleUtcToKstStrings(schedule).map(t => Date.parse(date + "T" + t + ":00+09:00"));
+  const updates = times.map(t => Date.parse(t)).filter(t => t <= +now).sort((a, b) => a - b);
+  let due = 0, published = 0, missed = 0, late = 0;
+  for (const [i, start] of planned.entries()) {
+    if (start > +now) break;
+    due++;
+    const end = planned[i + 1] ?? Infinity;
+    const first = updates.find(t => t >= start && t < end);
+    if (first !== undefined) {
+      published++;
+      if (first >= start + GRACE_SECONDS * 1_000) late++;
+    } else if (end <= +now) {
+      missed++;
+    }
+  }
+  return { date, planned: planned.length, due, published, missed, late, pending: due - published - missed };
+}
+
+export function buildFreshness(
+  updatedAtUtc: string,
+  nextUpdateAtUtc: string | undefined,
+  now = new Date(),
+  publicationTimes?: readonly string[],
+) {
   const generatedAt = now.toISOString();
   const updatedMs = new Date(updatedAtUtc).getTime();
   const generatedMs = new Date(generatedAt).getTime();
@@ -12,8 +41,11 @@ export function buildFreshness(updatedAtUtc: string, nextUpdateAtUtc: string | u
 
   const nextMs = Date.parse(nextUpdateAtUtc ?? "");
   const overdueSec = Number.isFinite(nextMs) ? Math.max(0, Math.floor((generatedMs - nextMs) / 1000)) : null;
+  const coverage = publicationTimes && publicationCoverage(publicationTimes, now);
   return {
-    scheduleStatus: overdueSec === null ? "unknown" : overdueSec >= GRACE_SECONDS ? "delayed" : "on_schedule",
+    scheduleStatus: overdueSec === null ? "unknown" : overdueSec >= GRACE_SECONDS ? "delayed"
+      : coverage?.missed ? "incomplete" : "on_schedule",
+    coverage,
     overdueSec,
     generatedAt,
     ingestionLagSec,

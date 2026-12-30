@@ -785,6 +785,7 @@ CREATE TABLE IF NOT EXISTS snapshot_runs (
   finished_at TIMESTAMPTZ,
   status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'published', 'failed')),
   snapshot_id TEXT,
+  run_report JSONB,
   PRIMARY KEY (mode, slot_utc)
 );
 CREATE TABLE IF NOT EXISTS uploaded_images (

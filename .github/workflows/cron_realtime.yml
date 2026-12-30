@@ -1,13 +1,8 @@
 name: Snapshot Pipeline
-run-name: Snapshot Pipeline · ${{ github.event.schedule || 'manual' }} (UTC)
+run-name: Snapshot Pipeline · manual recovery
 
+# Vercel owns all four daily slots. Manual recovery still checks the same slot lock.
 on:
-  schedule:
-    # 같은 네 시각을 분리해 지연된 실행도 본래 어느 시각에 예약됐는지 남긴다.
-    - cron: "10 0 * * *" # KST 09:10
-    - cron: "10 2 * * *" # KST 11:10
-    - cron: "10 4 * * *" # KST 13:10
-    - cron: "10 6 * * *" # KST 15:10
   workflow_dispatch:
 
 concurrency:
@@ -16,19 +11,17 @@ concurrency:
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   run-snapshot:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Trigger snapshot pipeline
         env:
-          GH_TOKEN: ${{ github.token }}
           APP_URL: ${{ secrets.APP_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
-          SCHEDULE_EXPR: ${{ github.event.schedule }}
         run: |
           set -euo pipefail
 
@@ -37,31 +30,7 @@ jobs:
             exit 1
           fi
 
-          # 시작이 다음 날로 밀려도 GitHub 생성 시각 이전의 원래 예약을 찾는다.
-          # 재실행은 원래 시각 대비 지연 통계에서 제외한다.
           headers=(-H "x-github-run-id: $GITHUB_RUN_ID")
-          slot_pattern='^([0-5]?[0-9]) ([01]?[0-9]|2[0-3]) [*] [*] [*]$'
-          if [[ "${GITHUB_EVENT_NAME:-}" = schedule && "${GITHUB_RUN_ATTEMPT:-1}" = 1 && "${SCHEDULE_EXPR:-}" =~ $slot_pattern ]]; then
-            minute=$((10#${BASH_REMATCH[1]}))
-            hour=$((10#${BASH_REMATCH[2]}))
-            started=$(date -u +%s)
-            created=$started
-            if [ -n "${GH_TOKEN:-}" ]; then
-              if created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at) &&
-                 origin=$(date -u -d "$created_at" +%s); then
-                created=$origin
-              else
-                echo "::warning::Run metadata unavailable. Estimating the scheduled date from runner time."
-              fi
-            fi
-            due=$((created - (created - hour * 3600 - minute * 60) % 86400))
-            runner_lag=$((started - due))
-            headers+=(-H "x-scheduled-at: $due")
-            printf 'slotKst=%02d:%02d runnerLagSec=%d\n' "$(( (hour + 9) % 24 ))" "$minute" "$runner_lag" | tee -a "$GITHUB_STEP_SUMMARY"
-            if (( runner_lag >= 900 )); then
-              echo "::warning::Scheduled run started 15+ minutes after its own slot"
-            fi
-          fi
 
           # 하루 한 번 하는 정리는 서버가 마지막 성공 시각을 보고 스스로 판단한다.
           endpoint="${APP_URL%/}/api/cron/snapshot?mode=realtime&due=1"
@@ -143,7 +112,7 @@ jobs:
             jq . <<<"${report}"
             echo '```'
           } >> "${GITHUB_STEP_SUMMARY}"
-          if [ "${GITHUB_EVENT_NAME:-}" = "schedule" ] && [ "${GITHUB_RUN_ATTEMPT:-1}" = 1 ] && [ "${runner_lag:-0}" -lt 900 ] && jq -e '(.triggerLagSec // 0) >= 900' <<<"${report}" >/dev/null; then
+          if jq -e '(.triggerLagSec // 0) >= 900' <<<"${report}" >/dev/null; then
             echo "::warning::Snapshot request arrived 15+ minutes after the latest scheduled slot"
           fi
           if jq -e '(.modelUsage.failures // 0) > 0 or (.modelUsage.transport.noResponse // 0) > 0 or

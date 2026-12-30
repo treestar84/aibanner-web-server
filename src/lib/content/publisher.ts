@@ -302,7 +302,7 @@ export async function publishContentBundles() {
       const old = await previous(lang);
       const base = {
         mode: snapshot.pipeline_mode,
-        freshness: buildFreshness(snapshot.updated_at_utc, snapshot.next_update_at_utc),
+        freshness: buildFreshness(snapshot.updated_at_utc, snapshot.next_update_at_utc, new Date(), snapshot.publication_times),
         snapshotId: snapshot.snapshot_id,
         updatedAt: snapshot.updated_at_utc,
       };

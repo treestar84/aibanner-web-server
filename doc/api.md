@@ -34,6 +34,12 @@
 
 ### 3.1 `GET /api/v1/meta`
 
+메타·상위·인기 목록의 `freshness.coverage`는 한국 날짜 `date`를 기준으로 하루 계획 `planned`,
+도래 `due`, 공개 `published`, 닫힌 구간 누락 `missed`, 15분 이상 늦은 공개 `late`,
+현재 발행 대기 `pending`를 반환합니다. `due = published + missed + pending`입니다.
+현재 지연은 `scheduleStatus=delayed`로 우선 표시합니다. 현재 시각이 다음 예약 전이어도
+앞선 구간이 비면 `incomplete`입니다. 과거 응답에는 `coverage`가 없을 수 있습니다.
+
 최신 스냅샷 메타 정보를 반환합니다.
 
 응답 예시:
@@ -403,7 +409,7 @@ curl "http://localhost:3000/api/v1/youtube/recent?limit=20&type=all"
 
 인증:
 
-- `CRON_SECRET`가 설정된 경우 헤더 필요
+- `CRON_SECRET`가 없으면 실행을 거부합니다. 정기 경로 `/api/cron/snapshot/scheduled`는 운영 환경과 Vercel 예약 메타데이터도 검사합니다.
 - `Authorization: Bearer <CRON_SECRET>`
 
 요청 예시:

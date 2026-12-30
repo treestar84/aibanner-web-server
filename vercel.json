@@ -1,3 +1,12 @@
 {
-  "$schema": "https://openapi.vercel.sh/vercel.json"
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "schedules": {
+    "realtime-news": {
+      "path": "/api/cron/snapshot/scheduled",
+      "schedule": "10 0,2,4,6 * * *",
+      "timezone": "UTC",
+      "jitter": 15,
+      "requestMethod": "GET"
+    }
+  }
 }

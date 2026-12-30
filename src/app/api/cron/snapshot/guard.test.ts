@@ -67,3 +67,46 @@ test("실행 조회는 인증된 읽기 전용이며 같은 ID의 첫 도착 시
   assert.equal((await db.query("SELECT * FROM snapshot_runs")).rows.length, 1);
   assert.equal((await db.query("SELECT * FROM resource_lease")).rows.length, 0);
 });
+
+test("예약 경로는 인증 및 회차 메타데이터 없이는 비용 원장을 만들지 않는다", async t => {
+  const { db } = await postgresFixture(t);
+  const old = process.env.CRON_SECRET;
+  const deployment = process.env.VERCEL_ENV;
+  t.after(() => {
+    if (old === undefined) delete process.env.CRON_SECRET; else process.env.CRON_SECRET = old;
+    if (deployment === undefined) delete process.env.VERCEL_ENV; else process.env.VERCEL_ENV = deployment;
+  });
+  process.env.CRON_SECRET = "fixture";
+  process.env.VERCEL_ENV = "production";
+  const { GET } = await import("./scheduled/route");
+  const send = (headers: Record<string, string>) => GET(new NextRequest(
+    "https://example.invalid/api/cron/snapshot/scheduled", { headers }));
+  assert.equal((await send({})).status, 401);
+  assert.equal((await send({ authorization: "Bearer fixture" })).status, 400);
+  assert.equal((await send({ authorization: "Bearer fixture", "x-github-run-id": "105" })).status, 400);
+  assert.equal((await db.query("SELECT * FROM snapshot_triggers")).rows.length, 0);
+  assert.equal((await db.query("SELECT * FROM snapshot_runs")).rows.length, 0);
+  assert.equal((await db.query("SELECT * FROM resource_lease")).rows.length, 0);
+
+  // A scheduled delivery, its duplicate and a recovery all see one committed edition.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-31T00:21:00Z") });
+  await db.exec(`INSERT INTO snapshots(snapshot_id, updated_at_utc, next_update_at_utc)
+    VALUES ('20261231_0917_KST','2026-12-31 00:17Z','2026-12-31 02:10Z');
+    INSERT INTO keywords(snapshot_id,keyword_id,keyword,rank,delta_rank,is_new,score)
+    VALUES ('20261231_0917_KST','item','Item',1,0,true,1);
+    INSERT INTO snapshot_candidates(snapshot_id, keyword, keyword_normalized)
+    VALUES ('20261231_0917_KST','Item','item');`);
+  const headers = {
+    authorization: "Bearer fixture", "ce-vssschedulename": "realtime-news", "ce-vssnamespace": "default",
+    "ce-type": "com.vercel.schedule.v1beta", "ce-vssschedulesource": "static",
+    "ce-id": "schx_test", "ce-vssscheduledat": "2026-12-31T00:10:00Z",
+  };
+  const current = await send(headers);
+  assert.equal((await current.json()).skipped, "already_current");
+  const duplicate = await send(headers);
+  assert.equal((await duplicate.json()).skipped, "already_published");
+  assert.deepEqual((await db.query("SELECT trigger_id, current_snapshot_id FROM snapshot_triggers")).rows,
+    [{ trigger_id: "vc-schx_test", current_snapshot_id: "20261231_0917_KST" }]);
+  assert.equal((await db.query("SELECT * FROM snapshot_runs")).rows.length, 0);
+  assert.equal((await db.query("SELECT * FROM resource_lease")).rows.length, 0);
+});

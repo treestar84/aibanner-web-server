@@ -52,3 +52,13 @@ export async function finishRun(run: RunSlot, snapshotId: string | null) {
     WHERE mode=${run.mode} AND slot_utc=${run.slot.toISOString()} AND status='running'
       AND trigger_id IS NOT DISTINCT FROM ${run.triggerId}`;
 }
+
+// Only the publication owner can attach aggregate counters. Retries and late
+// requests cannot replace a report or attach it to a different snapshot.
+export async function recordPublicationReport(run: RunSlot, snapshotId: string, report: object) {
+  const rows = await sql`UPDATE snapshot_runs SET run_report=${JSON.stringify(report)}::jsonb
+    WHERE mode=${run.mode} AND slot_utc=${run.slot.toISOString()} AND status='published'
+      AND snapshot_id=${snapshotId} AND trigger_id IS NOT DISTINCT FROM ${run.triggerId}
+      AND run_report IS NULL RETURNING snapshot_id`;
+  if (!rows.length) throw new Error("No matching publication to report");
+}

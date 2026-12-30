@@ -14,7 +14,7 @@ const complete = {
 };
 
 // 실행 중인 배포를 호출하지 않고 워크플로의 실제 셸과 jq 검사를 거친다.
-function exercise(payload: unknown, code = 200, schedule = "", attempt = 1, observed?: unknown) {
+function exercise(payload: unknown, code = 200, attempt = 1, observed?: unknown) {
   const dir = mkdtempSync(join(tmpdir(), "snapshot-workflow-"));
   try {
     const response = typeof payload === "string" ? payload : JSON.stringify(payload);
@@ -36,8 +36,8 @@ function exercise(payload: unknown, code = 200, schedule = "", attempt = 1, obse
     `], {
       encoding: "utf8",
       env: {
-        NODE_ENV: "test", GITHUB_RUN_ID: "1234567890", GITHUB_EVENT_NAME: "schedule", PATH: process.env.PATH, OBSERVED: observed ? JSON.stringify(observed) : "", RESPONSE: response, CODE: String(code),
-        SCHEDULE_EXPR: schedule, GITHUB_RUN_ATTEMPT: String(attempt),
+        NODE_ENV: "test", GITHUB_RUN_ID: "1234567890", GITHUB_EVENT_NAME: "workflow_dispatch", PATH: process.env.PATH, OBSERVED: observed ? JSON.stringify(observed) : "", RESPONSE: response, CODE: String(code),
+        GITHUB_RUN_ATTEMPT: String(attempt),
         APP_URL: "https://example.invalid", CRON_SECRET: "hidden-secret",
         TMPDIR: dir, GITHUB_STEP_SUMMARY: join(dir, "summary"),
       },
@@ -50,22 +50,19 @@ function exercise(payload: unknown, code = 200, schedule = "", attempt = 1, obse
   }
 }
 
-test("기존 네 시각을 유지하고 다음 예약을 지난 실행도 본래 예정 시각과 비교한다", () => {
-  const entries = Array.from(workflow.matchAll(/^    - cron: "([^"]+)"/gm), (m) => m[1]);
+test("실시간 예약은 Vercel 한 곳에서만 기존 네 시각에 실행한다", () => {
+  const config = JSON.parse(readFileSync(new URL("../../../../../vercel.json", import.meta.url), "utf8"));
   const expected = parseScheduleUtc(undefined, defaultScheduleUtcForMode());
-  assert.deepEqual(entries, expected.map(({ minute, hour }) => `${minute} ${hour} * * *`));
-  assert.match(workflow, /SCHEDULE_EXPR: \$\{\{ github\.event\.schedule \}\}/);
-  const onTime = exercise(complete, 200, entries[3]);
-  assert.equal(onTime.status, 0, onTime.log);
-  assert.match(onTime.log, /slotKst=15:10 runnerLagSec=240/);
-  assert.doesNotMatch(onTime.log, /::warning::/);
-  // 서버에서 가장 최근 06:10과 비교하면 4분밖에 늦지 않은 것으로 보인다.
-  const late = exercise({ ...complete, triggerLagSec: 240 }, 200, entries[0]);
-  assert.match(late.log, /slotKst=09:10 runnerLagSec=21840/);
-  assert.match(late.log, /::warning::Scheduled run/);
-  assert.equal(late.attempts, 1);
-  assert.doesNotMatch(exercise(complete, 200, entries[0], 2).log, /runnerLagSec/);
-  assert.doesNotMatch(exercise(complete, 200, "private-body").log, /runnerLagSec/);
+  assert.ok(expected.every((slot) => slot.minute === 10));
+  assert.deepEqual(config.schedules, {
+    "realtime-news": {
+      path: "/api/cron/snapshot/scheduled", schedule: "10 " + expected.map(s => s.hour).join(",") + " * * *",
+      timezone: "UTC", jitter: 15, requestMethod: "GET",
+    },
+  });
+  assert.equal(config.crons, undefined);
+  assert.doesNotMatch(workflow, /^\s*schedule:|^\s*- cron:/m);
+  assert.match(workflow, /github.ref == 'refs\/heads\/main' && github.event_name == 'workflow_dispatch'/);
 });
 
 test("워크플로가 공개 회차와 후보 저장 수를 확인하고 부분 실패·발행 공백을 경고한다", () => {
@@ -127,23 +124,23 @@ const verified = {
 
 test("응답 유실·재실행 시 같은 실행 ID와 일치하는 실제 후보만 인정한다", () => {
   for (const code of [0, 409, 429, 503]) {
-    const recovered = exercise("private-body", code, "", 1, verified);
+    const recovered = exercise("private-body", code, 1, verified);
     assert.equal(recovered.status, 0, recovered.log);
     assert.equal(recovered.attempts, 1);
     assert.equal(recovered.checks, 1);
   }
-  const repeated = exercise("private-body", 200, "10 0 * * *", 2, verified);
+  const repeated = exercise("private-body", 200, 2, verified);
   assert.equal(repeated.status, 0);
   assert.equal(repeated.attempts, 0);
   assert.equal(repeated.checks, 1);
   for (const mismatch of [{ matchedCount: 2 }, { triggerId: "98" }, { state: "failed" }]) {
-    assert.equal(exercise("", 503, "", 1, { ...verified, ...mismatch }).status, 1);
+    assert.equal(exercise("", 503, 1, { ...verified, ...mismatch }).status, 1);
   }
 });
 
 test("동일 회차 건너뛰기는 한 번만 처리하고 임의 성공 응답은 거절한다", () => {
   for (const skipped of ["already_current", "already_published"]) {
-    const run = exercise({ ok: true, skipped }, 200, "", 1, verified);
+    const run = exercise({ ok: true, skipped }, 200, 1, verified);
     assert.equal(run.status, 0);
     assert.equal(run.attempts, 1);
   }

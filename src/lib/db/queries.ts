@@ -24,6 +24,8 @@ import { loadKeywordSparklines, type KeywordDailyCount } from "./keyword-sparkli
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export interface Snapshot {
+  /** Public updates in the preceding day, returned with the latest listing in one query. */
+  publication_times?: string[];
   snapshot_id: string;
   pipeline_mode: PipelineMode;
   updated_at_utc: string;
@@ -843,26 +845,22 @@ export async function getLatestSnapshotWithKeywords(
   mode?: PipelineMode,
   completedOnly = snapshotPublicationReadsEnabled(),
 ): Promise<Snapshot | null> {
-  const rows = mode
-    ? ((await sql`
+  const rows = await sql`
+    WITH latest AS (
       SELECT s.* FROM snapshots s
-      WHERE (${!completedOnly}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND s.pipeline_mode = ${mode}
-        AND EXISTS (
-          SELECT 1 FROM keywords k
-          WHERE k.snapshot_id = s.snapshot_id
-        )
-      ORDER BY s.created_at DESC
-      LIMIT 1
-    `) as Snapshot[])
-    : ((await sql`
-      SELECT s.* FROM snapshots s
-      WHERE (${!completedOnly}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed') AND EXISTS (
-        SELECT 1 FROM keywords k
-        WHERE k.snapshot_id = s.snapshot_id
-      )
-      ORDER BY s.created_at DESC
-      LIMIT 1
-    `) as Snapshot[]);
+      WHERE (${!completedOnly}::boolean OR COALESCE(to_jsonb(s)->>'publication_status', 'completed') = 'completed')
+        AND (${mode ?? null}::text IS NULL OR s.pipeline_mode = ${mode ?? null})
+        AND EXISTS (SELECT 1 FROM keywords k WHERE k.snapshot_id = s.snapshot_id)
+      ORDER BY s.created_at DESC LIMIT 1
+    )
+    SELECT latest.*, (
+      SELECT json_agg(h.updated_at_utc ORDER BY h.updated_at_utc)
+      FROM snapshots h
+      WHERE h.pipeline_mode = latest.pipeline_mode
+        AND h.updated_at_utc BETWEEN latest.updated_at_utc - INTERVAL '24 hours' AND latest.updated_at_utc
+        AND COALESCE(to_jsonb(h)->>'publication_status', 'completed') = 'completed'
+        AND EXISTS (SELECT 1 FROM keywords k WHERE k.snapshot_id = h.snapshot_id)
+    ) AS publication_times FROM latest` as Snapshot[];
   return rows[0] ?? null;
 }
 

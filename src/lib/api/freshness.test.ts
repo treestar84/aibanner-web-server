@@ -67,3 +67,28 @@ test("수동 노출 종료는 보이는 항목에만 적용하고 목록 유효 
   assert.equal(nextHotExpiry([{ keyword_id: "other", hot_expires_at_utc: later }], expiries), later);
   assert.equal(nextHotExpiry([], expiries), null);
 });
+
+test("12월 30일 실제 지연 두 건과 합류 한 건은 오전 회차를 채우지 않는다", () => {
+  const times = ["2026-12-30T06:07:05Z", "2026-12-30T09:15:36Z", "2026-12-30T11:45:24Z"];
+  const state = buildFreshness(times[1], "2026-12-31T00:10:00Z", new Date("2026-12-30T12:27:00Z"), times);
+  assert.equal(state.scheduleStatus, "incomplete");
+  assert.deepEqual(state.coverage, {
+    date: "2026-12-30", planned: 4, due: 4, published: 2, missed: 2, late: 2, pending: 0,
+  });
+  const next = buildFreshness(times[1], "2026-12-31T00:10:00Z", new Date("2026-12-30T15:00:00Z"), times);
+  assert.equal(next.scheduleStatus, "on_schedule");
+  assert.deepEqual(next.coverage, {
+    date: "2026-12-31", planned: 4, due: 0, published: 0, missed: 0, late: 0, pending: 0,
+  });
+});
+
+test("도착 전인 최신 회차와 이미 닫힌 누락 구간을 구별한다", () => {
+  const old = "2026-12-29T06:13:00Z";
+  const due = "2026-12-30T00:10:00Z";
+  const state = (now: string) => buildFreshness(old, due, new Date(now), [old, "bad-date"]);
+  assert.equal(state(due).coverage?.pending, 1);
+  assert.equal(state("2026-12-30T00:26:00Z").scheduleStatus, "delayed");
+  assert.equal(state("2026-12-30T00:26:00Z").coverage?.missed, 0);
+  assert.equal(state("2026-12-30T02:10:00Z").coverage?.missed, 1);
+  assert.equal(state("2026-12-30T02:10:00Z").coverage?.pending, 1);
+});

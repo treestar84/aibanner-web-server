@@ -48,7 +48,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(
       {
         mode: snapshot.pipeline_mode,
-        freshness: buildFreshness(snapshot.updated_at_utc, snapshot.next_update_at_utc, now),
+        freshness: buildFreshness(snapshot.updated_at_utc, snapshot.next_update_at_utc, now, snapshot.publication_times),
         snapshotId: snapshot.snapshot_id,
         updatedAt: snapshot.updated_at_utc,
         lifecycleDays,

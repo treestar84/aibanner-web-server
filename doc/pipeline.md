@@ -351,16 +351,21 @@ curl -X GET http://localhost:3000/api/cron/snapshot \
   -H "Authorization: Bearer <CRON_SECRET>"
 ```
 
-### GitHub Actions 자동 실행
+### 정기 실행과 수동 복구
 
-`.github/workflows/cron_realtime.yml`에서 Vercel API를 호출합니다.
+`vercel.json`의 정적 예약 `realtime-news`가 매일 09:10, 11:10, 13:10, 15:10 KST에
+`GET /api/cron/snapshot/scheduled`를 호출합니다. Hobby에서는 시작 시각이 각 예약 뒤
+15분 범위 안에서 분산되며 서비스 지연이 추가될 수도 있습니다. 운영 환경의
+`CRON_SECRET`과 예약 정보가 모두 유효해야 합니다. 지난 구간의 요청으로 다음 회차를 만들지 않습니다.
 
-```yaml
-schedule:
-  - cron: "10 0,2,4,6 * * *" # KST 09:10 / 11:10 / 13:10 / 15:10
-```
+`.github/workflows/cron_realtime.yml`은 main에서 수동 복구 전용입니다. 실행 전에
+`snapshot_runs`의 구간과 `snapshot_triggers`의 도착 기록을 확인합니다. 처리 중이거나 이미 시도한
+구간을 다시 생성하지 않습니다. 전송 결과만 불분명할 때는 실행 ID로 상태만 확인합니다.
+GitHub의 `APP_URL`, `CRON_SECRET`은 수동 복구에 계속 사용합니다.
 
-프로덕션에는 `APP_URL`, `CRON_SECRET` GitHub secret이 필요합니다.
+`scripts/db/migrations/20261230-snapshot-run-report.sql`을 먼저 적용합니다.
+`snapshot_runs.run_report`에는 발행 결과와 모델·검색·수집 집계만 기록합니다.
+기존 행은 비어 있으며 집계 저장 실패가 재발행을 유발하지 않습니다.
 
 ### DB 마이그레이션
 

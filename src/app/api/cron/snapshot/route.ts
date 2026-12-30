@@ -1,6 +1,7 @@
 import { snapshotPublicationEnabled } from "@/lib/deferred-rollout";
 import { linkExisting, recordTrigger, triggerStatus } from "@/lib/db/snapshot-triggers";
-import { claimRun, finishRun, type RunSlot } from "@/lib/db/pipeline-guards";
+import { scheduledPublication } from "@/lib/pipeline/publication-trigger";
+import { claimRun, finishRun, recordPublicationReport, type RunSlot } from "@/lib/db/pipeline-guards";
 import { assertSnapshotPublicationSchema, getLatestSnapshotWithKeywords } from "@/lib/db/queries";
 import { acquireLease, pruneResourceGuards, releaseLease } from "@/lib/db/resource-guards";
 import { latestDueSlot, resolveScheduleUtc, secondsSinceDueSlot } from "@/lib/pipeline/schedule";
@@ -45,16 +46,20 @@ export async function GET(req: NextRequest) {
       (scheduledAt !== null && !/^\d{10}$/.test(scheduledAt))) {
     return NextResponse.json({ error: "Invalid run metadata" }, { status: 400 });
   }
-  const run: RunSlot = {
+  const scheduledPath = req.nextUrl.pathname.replace(/\/$/, "").endsWith("/scheduled");
+  const run: RunSlot | null = scheduledPath ? scheduledPublication(req.headers, now) : {
     mode, triggerId, slot: latestDueSlot(now, resolveScheduleUtc(mode)),
     scheduled: scheduledAt ? new Date(Number(scheduledAt) * 1000) : null,
   };
+  if (!run || (!scheduledPath && (req.headers.has("ce-id") || req.headers.has("x-vercel-cron-schedule")))) {
+    return NextResponse.json({ error: "Invalid or expired scheduled occurrence" }, { status: 400 });
+  }
   const publish = snapshotPublicationEnabled();
   const leaseKey = `snapshot:${mode}`;
   let lease: string | null;
   try {
-    if (triggerId && !await recordTrigger(run, now)) {
-      const observed = await triggerStatus(triggerId);
+    if (run.triggerId && !await recordTrigger(run, now)) {
+      const observed = await triggerStatus(run.triggerId);
       return observed?.ok
         ? NextResponse.json({ ...observed, skipped: "already_published" })
         : NextResponse.json({ error: "Trigger already received", state: observed?.state }, { status: 409 });
@@ -75,7 +80,7 @@ export async function GET(req: NextRequest) {
     if (latest && new Date(latest.updated_at_utc) >= run.slot) {
       await linkExisting(run, latest.snapshot_id);
       return NextResponse.json({
-        ok: true, skipped: "already_current", snapshotId: latest.snapshot_id, triggerId,
+        ok: true, skipped: "already_current", snapshotId: latest.snapshot_id, triggerId: run.triggerId,
         scheduledUtc: run.scheduled, slotUtc: run.slot, arrivedAt: now,
       });
     }
@@ -156,6 +161,25 @@ async function runSnapshotCron(run: RunSlot, runRetention: boolean, publish: boo
     const contentPublication = publish ? await publishAfterSnapshot(mode) : undefined;
 
     const durationMs = Date.now() - startedAt;
+    // Retain aggregate metrics even after Vercel logs expire. A failed
+    // diagnostic write must never cause a second paid run.
+    const report = {
+      keywordCount: result.keywordCount, reusedCount: result.reusedCount,
+      totalCount: result.totalCount, candidateCount: result.candidateCount,
+      incompleteDetails: result.incompleteDetails, missedSlots: result.missedSlots,
+      triggerLagSec, durationMs, sourceHealth: result.sourceHealth,
+      searchHealth: result.searchHealth, modelUsage: result.modelUsage, youtube: youtubeResult,
+      failedSteps: [
+        ...(youtubeError ? ["youtube"] : []),
+        ...(postSurvivalError ? ["postSurvival"] : []),
+        ...(tier.tierDemotionError ? ["tierDemotion"] : []),
+        ...(retention.retentionError ? ["retention"] : []),
+        ...(contentPublication && "error" in contentPublication ? ["contentPublication"] : []),
+      ],
+    };
+    await recordPublicationReport(run, result.snapshotId, report)
+      .catch(() => console.warn("[cron/report] could not persist usage totals"));
+    console.info("[cron/publication]", JSON.stringify({ snapshotId: result.snapshotId, ...report }));
     return NextResponse.json({
       ok: true,
       contentPublication,

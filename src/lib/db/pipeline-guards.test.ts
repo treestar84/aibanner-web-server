@@ -48,3 +48,23 @@ test("중복 마이그레이션, 키별 일시 정지, 월간 Exa 최종 한 건
   const counter = await db.query<{ n: number }>("SELECT used::int AS n FROM resource_budget WHERE bucket='snapshot:exa'");
   assert.equal(counter.rows[0].n, 1200);
 });
+
+test("발행 시각·사용량을 원래 실행에만 저장하며 보고서 재기록을 막는다", async t => {
+  const { db } = await postgresFixture(t);
+  const { claimRun, finishRun, recordPublicationReport } = await import("./pipeline-guards");
+  const migration = readFileSync(new URL("../../../scripts/db/migrations/20261230-snapshot-run-report.sql", import.meta.url), "utf8");
+  await db.exec("ALTER TABLE snapshot_runs DROP COLUMN run_report");
+  const slot = new Date("2026-12-30T00:10:00Z");
+  const run = { mode: "realtime" as const, slot, scheduled: slot, triggerId: "vc-1" };
+  assert.equal(await claimRun(run), "claimed");
+  await db.exec(migration);
+  await db.exec(migration);
+  const snapshot = "20261230_0920_KST";
+  await assert.rejects(recordPublicationReport(run, snapshot, {}));
+  await finishRun(run, snapshot);
+  await assert.rejects(recordPublicationReport({ ...run, triggerId: "vc-2" }, snapshot, {}));
+  await assert.rejects(recordPublicationReport(run, "other", {}));
+  await recordPublicationReport(run, snapshot, { totalCount: 20 });
+  await assert.rejects(recordPublicationReport(run, snapshot, { totalCount: 10 }));
+  assert.deepEqual((await db.query("SELECT run_report FROM snapshot_runs")).rows, [{ run_report: { totalCount: 20 } }]);
+});
