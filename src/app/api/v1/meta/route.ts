@@ -34,8 +34,9 @@ export async function GET(req: NextRequest) {
         nextUpdateAt: snapshot.next_update_at_utc,
         scheduleKst: scheduleKstForMode(snapshot.pipeline_mode),
         policy: {
-          attribution:
-            "모든 요약은 출처 링크와 함께 제공됩니다. 요약과 제목 번역은 AI가 생성했습니다.",
+          attribution: req.nextUrl.searchParams.get("lang") === "en"
+            ? "Summaries include links to the original sources. AI generates the summaries and translates the headlines."
+            : "모든 요약은 출처 링크와 함께 제공됩니다. 요약과 제목 번역은 AI가 생성했습니다.",
           takedown_contact: "angelyrlove7@gmail.com",
         },
       },
