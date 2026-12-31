@@ -168,6 +168,7 @@ async function runSnapshotCron(run: RunSlot, runRetention: boolean, publish: boo
       totalCount: result.totalCount, candidateCount: result.candidateCount,
       incompleteDetails: result.incompleteDetails, missedSlots: result.missedSlots,
       triggerLagSec, durationMs, sourceHealth: result.sourceHealth, sourceDates: result.sourceDates,
+      collectionActivity: result.collectionActivity, publicationReview: result.publicationReview,
       searchHealth: result.searchHealth, modelUsage: result.modelUsage, youtube: youtubeResult,
       failedSteps: [
         ...(youtubeError ? ["youtube"] : []),

@@ -1,4 +1,6 @@
 import { withModelUsage } from "./model_usage";
+import { observe, reviewPublication } from "./publication_review";
+import { matchedSubject, reviewStories } from "./story_review";
 import { mapWithConcurrency } from "./concurrency";
 import { collectRssItems } from "./rss";
 import { collectHnItems } from "./hn_source";
@@ -17,6 +19,7 @@ import {
   SourceDisabledError,
   statusOf,
   validateCollectedItems,
+  type CollectionActivity,
   type SourceReport,
   type SourceStatus,
 } from "./source_report";
@@ -372,6 +375,7 @@ function pickLatestPublishedAt(items: RssItem[]): string | null {
 }
 
 interface SourceResult {
+  readonly activity?: CollectionActivity;
   readonly key: string;
   readonly status: SourceStatus;
   readonly partCount?: number;
@@ -396,15 +400,22 @@ async function collectWithIncrementalWindow(
     diagnosticStarted,
   );
 
+  const exceeded = new Set<string>();
   const channelHours = (id: string) => {
     const previous = stateMap.get(`${stateKey}:${id}`);
+    const last = parseUtcMillis(previous?.last_success_at_utc);
+    if (last !== null && diagnosticStarted - last > profile.sourceWindow.maxHours * 3_600_000) exceeded.add(id);
     return previous ? resolveIncrementalWindowHours(profile.sourceWindow, previous, diagnosticStarted) : windowHours;
   };
 
+  const activityFor = (activity?: CollectionActivity) => activity && plan.perChannel
+    ? { ...activity, windowExceeded: exceeded.size } : activity;
+  let measured: CollectionActivity | undefined;
   try {
     const collected = plan.perChannel
       ? await plan.collect(windowHours, channelHours)
       : await plan.collect(windowHours);
+    if (!Array.isArray(collected)) measured = collected.activity;
     const report = validateCollectedItems(Array.isArray(collected)
       ? { items: collected, partCount: 1, problems: [] }
       : collected);
@@ -426,6 +437,7 @@ async function collectWithIncrementalWindow(
     return {
       key: plan.key,
       status,
+      activity: activityFor(measured),
       partCount: report.partCount,
       problemCount: report.problems.length,
       failures: sourceFailureCounts(report.problems.map(p => p.reason)),
@@ -454,6 +466,7 @@ async function collectWithIncrementalWindow(
     const parts = err instanceof AllPartsFailed ? err.problems : undefined;
     return {
       key: plan.key, status: disabled ? "disabled" : "failed", items: [], detail,
+      activity: activityFor(err instanceof AllPartsFailed ? err.activity : measured),
       partCount: parts?.length, problemCount: parts?.length,
       failures: disabled ? undefined : sourceFailureCounts(parts?.map(p => p.reason) ?? [detail]),
     };
@@ -674,7 +687,10 @@ async function ensureLocalizedStoredSources(sources: Source[]): Promise<Source[]
 interface TopicWork {
   readonly eventContext: EventContext;
   /** 며칠 안에 같은 소식을 다뤘으면 그때의 요약과 출처. */
-  readonly stored: (ReusableTopic & { readonly sources: readonly Source[] }) | null;
+  readonly stored: (ReusableTopic & {
+    readonly sources: readonly Source[];
+    readonly originalSources: readonly Source[];
+  }) | null;
   /** 저장된 요약을 새 기사로 다시 쓸지. */
   readonly refresh: boolean;
   readonly search: SearchPlan;
@@ -1034,10 +1050,8 @@ async function planTopicWork(
       const topic = reusable.get(parseTopicIdentity(keyword.keyword).key);
       const eventContext = buildEventContext(keyword, allItems);
       if (!topic) return { keyword, eventContext, stored: null };
-      const sources = dropUnrelatedOrigins(
-        keyword.keyword,
-        await getSourcesByKeyword(topic.keyword.snapshot_id, topic.keyword.keyword_id)
-      );
+      const originalSources = await getSourcesByKeyword(topic.keyword.snapshot_id, topic.keyword.keyword_id);
+      const sources = dropUnrelatedOrigins(keyword.keyword, originalSources);
       const isUsable =
         sources.length > 0 &&
         sources.every(isAllowedEvidence) &&
@@ -1045,7 +1059,7 @@ async function planTopicWork(
           url: topic.keyword.top_source_url ?? "",
           domain: topic.keyword.top_source_domain ?? "",
         });
-      return { keyword, eventContext, stored: isUsable ? { ...topic, sources } : null };
+      return { keyword, eventContext, stored: isUsable ? { ...topic, sources, originalSources } : null };
     })
   );
 
@@ -1139,6 +1153,8 @@ async function runSnapshotPipelineInternal(
   missedSlots: number;
   searchHealth: SearchHealth;
   sourceDates: Awaited<ReturnType<typeof persistSnapshot>>;
+  collectionActivity: Record<string, CollectionActivity>;
+  publicationReview: ReturnType<typeof reviewPublication>;
   sourceHealth: (Pick<SourceResult, "key" | "status" | "partCount" | "problemCount" | "failures"> & { count: number })[];
   mode: PipelineMode;
 }> {
@@ -1240,9 +1256,8 @@ async function runSnapshotPipelineInternal(
     };
   });
 
-  const seriesHistoryOf = buildSeriesHistory(
-    await Promise.all(historySnapshots.map((snapshot) => getTopKeywords(snapshot.snapshot_id, 10)))
-  );
+  const historyTop = await Promise.all(historySnapshots.map((snapshot) => getTopKeywords(snapshot.snapshot_id, 10)));
+  const seriesHistoryOf = buildSeriesHistory(historyTop);
   const historyByKeywordId = new Map<string, RankingHistoryStats>(
     rankedWithHistory.map(({ keyword }) => [keyword.keywordId, seriesHistoryOf(keyword.keyword)])
   );
@@ -1365,6 +1380,13 @@ async function runSnapshotPipelineInternal(
 
   // 7) 소식마다 할 일을 먼저 정한다. 유료 검색을 순위 순서대로 나눠 주고, 새 키워드의 이름
   // 번역을 한 번에 모아 부르기 위해서다.
+  const protectedRanks = new Set(detailedRanked.filter(item =>
+    devReleaseIds.has(item.keyword.keywordId) ||
+    keywordLookupKeys(item).some(key => activeManualKeywordKeySet.has(key)),
+  ).map(item => item.rank));
+  const beforeSearch = observe(() => reviewStories(detailedRanked.map(item =>
+    matchedSubject(item, allItems, protectedRanks.has(item.rank)),
+  )));
   const { workById, searchHealth } = await planTopicWork(detailedRanked, allItems, historySnapshots, now);
   const newDetailedKeywordTexts = detailedRanked
     .filter((item) => !workById.get(item.keyword.keywordId)?.stored)
@@ -1479,6 +1501,13 @@ async function runSnapshotPipelineInternal(
     snapshotId, keywordCount, reusedCount, mode,
     totalCount: entries.length, candidateCount, incompleteDetails, missedSlots,
     searchHealth: searchHealth(), sourceDates,
+    publicationReview: reviewPublication(
+      entries.filter(({ keyword }) => detailedIds.has(keyword.keyword_id)), publishedAt, beforeSearch, protectedRanks,
+      { snapshots: historySnapshots, top: historyTop, work: workById },
+    ),
+    collectionActivity: Object.fromEntries(sourceResults.flatMap(
+      ({ key, activity }) => activity ? [[key, activity] as const] : [],
+    )),
     sourceHealth: sourceResults.map(({ key, status, items, partCount, problemCount, failures }) => ({
       key, status, count: items.length, partCount, problemCount, ...(failures && { failures }),
     })),

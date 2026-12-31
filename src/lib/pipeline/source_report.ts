@@ -2,8 +2,7 @@ import { mapWithConcurrency } from "./concurrency";
 import { publicHttpUrl } from "../safe-fetch";
 import type { RssItem } from "./rss";
 
-// 소스 하나의 수집 결과. 실패와 "새 글 없음"을 구분해 서버 로그에만 남긴다.
-// 앱으로 나가는 응답이나 DB에는 넣지 않는다.
+// 원본 진단은 서버 로그에만 남기고, 회차 보고서에는 정해진 집계만 전달한다.
 
 /** 인증 키가 없어 요청을 보내지 않은 소스. 고장이 아니므로 실패와 따로 적는다. */
 export class SourceDisabledError extends Error {
@@ -17,7 +16,7 @@ export interface SourceProblem {
 }
 
 export class AllPartsFailed extends Error {
-  constructor(readonly problems: readonly SourceProblem[]) {
+  constructor(readonly problems: readonly SourceProblem[], readonly activity?: CollectionActivity) {
     super(`all ${problems.length} parts failed (${formatProblems(problems)})`);
   }
 }
@@ -43,7 +42,26 @@ export function sourceFailureCounts(reasons: readonly string[]): Record<string, 
   return counts;
 }
 
+/** 요청별 원문, 계정, 주소, 예외를 보관하지 않는다. 실패한 회차도 같은 단위로 센다. */
+export interface CollectionActivity {
+  attempts: number;
+  retried: number;
+  first503: number;
+  retryHttpOk: number;
+  recovered: number;
+  retryDeferred: number;
+  retryDelayMs: number;
+  timedOut: number;
+  neverStarted: number;
+  emptyFeed: number;
+  noRecent: number;
+  fullPages: number;
+  possibleTruncation: number;
+  windowExceeded?: number;
+}
+
 export interface SourceReport {
+  readonly activity?: CollectionActivity;
   readonly items: RssItem[];
   readonly partCount: number;
   readonly successfulChannels?: readonly { channelId: string; count: number; latest: string | null }[];
@@ -55,6 +73,11 @@ export type SourceStatus = "ok" | "empty" | "partial" | "failed" | "disabled";
 /** Only fixed configuration keys and counters. Never include URLs, titles or response text. */
 export interface SourceSample {
   http?: number;
+  firstHttp?: number;
+  retryDelayMs?: number;
+  retryDeferred?: boolean;
+  timedOut?: boolean;
+  releasePage?: "short" | "full" | "possibly_truncated";
   attempts?: number;
   raw?: number;
   dated?: number;
@@ -78,8 +101,13 @@ export interface SourcePart {
 /** 여러 피드로 이뤄진 소스를 모은다. 일부가 실패해도 나머지는 쓰고, 전부 실패하면 던진다. */
 export async function collectParts(
   parts: readonly SourcePart[],
-  options: { gapMs?: number; concurrency?: number } = {}
+  options: { gapMs?: number; concurrency?: number; measure?: boolean } = {}
 ): Promise<SourceReport> {
+  const activity: CollectionActivity | undefined = options.measure ? {
+    attempts: 0, retried: 0, first503: 0, retryHttpOk: 0, recovered: 0,
+    retryDeferred: 0, retryDelayMs: 0, timedOut: 0, neverStarted: 0,
+    emptyFeed: 0, noRecent: 0, fullPages: 0, possibleTruncation: 0,
+  } : undefined;
   const successful = new Map<string, { channelId: string; count: number; latest: string | null }>();
   const collect = async (part: SourcePart) => {
     const started = Date.now();
@@ -96,8 +124,30 @@ export async function collectParts(
     } catch (err) {
       const status = err instanceof Error && /HTTP (\d{3})\b/.exec(err.message);
       if (status) sample.http = Number(status[1]);
+      if (activity && err instanceof Error && err.name === "TimeoutError") sample.timedOut = true;
       throw err;
     } finally {
+      if (activity) {
+        const attempts = sample.attempts ?? 0;
+        activity.attempts += attempts;
+        if (sample.firstHttp === 503) activity.first503++;
+        if (attempts > 1) {
+          activity.retried++;
+          if (sample.http && sample.http >= 200 && sample.http < 300) activity.retryHttpOk++;
+          // 빈 피드는 정상 복구다. 200이어도 파싱/채널 검사가 실패하면 복구가 아니다.
+          if (accepted) activity.recovered++;
+        }
+        if (sample.retryDeferred) activity.retryDeferred++;
+        activity.retryDelayMs += sample.retryDelayMs ?? 0;
+        if (sample.timedOut) activity.timedOut++;
+        if (!attempts) activity.neverStarted++;
+        if (accepted && !accepted.length) {
+          if (sample.raw === 0) activity.emptyFeed++;
+          else if (sample.dated === 0) activity.noRecent++;
+        }
+        if (sample.releasePage === "possibly_truncated") activity.possibleTruncation++;
+        if (sample.releasePage && sample.releasePage !== "short") activity.fullPages++;
+      }
       if (part.healthKey) console.info("[source-part]", JSON.stringify({
         source: part.healthKey, ...sample, durationMs: Date.now() - started, accepted: accepted?.length ?? 0,
         state: sourceOutcome(sample, accepted?.length ?? 0, !accepted),
@@ -123,14 +173,14 @@ export async function collectParts(
       : []
   );
   if (parts.length > 0 && problems.length === parts.length) {
-    throw new AllPartsFailed(problems);
+    throw new AllPartsFailed(problems, activity);
   }
 
   const seen = new Set<string>();
   const items = results
     .flatMap((result) => (result.status === "fulfilled" ? result.value : []))
     .filter((item) => !seen.has(item.link) && seen.add(item.link));
-  return { items, partCount: parts.length, problems,
+  return { items, partCount: parts.length, problems, ...(activity && { activity }),
     ...(successful.size && { successfulChannels: Array.from(successful.values()) }) };
 }
 

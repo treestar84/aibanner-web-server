@@ -28,16 +28,19 @@ function pipelineFixture() {
   }));
   const fixture = {
     failSummary: true, missingSources: false, remaining: 0, exaEnabled: false,
-    searchRequests: [] as CollectSourcesOptions[],
+    searchRequests: [] as CollectSourcesOptions[], summaries: 0,
   };
   const mocks: Record<string, unknown> = {
     "./rss": { collectRssItems: async () => rows },
     "./reddit_source": { collectRedditItems: async () => { throw new SourceDisabledError(); } },
     "./hn_source": { collectHnItems: async () => { throw new Error("fixture offline"); } },
-    "./youtube_source": { collectYoutubeItems: async () => ({
-      items: [], partCount: 19,
-      problems: ["one", "two", "three"].map((part) => ({ part, reason: "HTTP 503" })),
-    }) },
+    "./youtube_source": { collectYoutubeItems: async (_window: number, channelHours: (id: string) => number) => {
+      channelHours("one");
+      return {
+        items: [], partCount: 19, activity: { first503: 3, attempts: 19 },
+        problems: ["one", "two", "three"].map((part) => ({ part, reason: "HTTP 503" })),
+      };
+    } },
     "./keywords": {
       normalizeKeywords: async (items: RssItem[]): Promise<NormalizedKeyword[]> =>
         items.map((item, i) => ({
@@ -70,6 +73,7 @@ function pipelineFixture() {
     },
     "./topic_summary": {
       writeTopicSummary: async ({ keyword }: { keyword: string }) => {
+        fixture.summaries++;
         if (fixture.failSummary) throw new Error("fixture summary failure");
         return {
           ko: { summary: "한글 요약 " + keyword, bullets: [] },
@@ -198,4 +202,39 @@ test("발행·후보·실행 완료 기록이 함께 커밋되고 합쳐진 예�
   }
   await db.exec("DELETE FROM snapshot_candidates WHERE keyword_normalized='alpina'");
   assert.equal((await triggerStatus("102"))?.ok, false);
+});
+
+test("비교 설정을 바꿔도 저장된 카드, 쿼리 수, 검색 예산과 생성 횟수가 같다", async t => {
+  const old = process.env.PUBLICATION_REVIEW_DISABLED;
+  t.after(() => {
+    if (old == null) delete process.env.PUBLICATION_REVIEW_DISABLED;
+    else process.env.PUBLICATION_REVIEW_DISABLED = old;
+  });
+  const samples: unknown[] = [];
+  for (const disabled of [true, false]) {
+    await t.test(disabled ? "기존 경로" : "비교 활성", async child => {
+      const { db, requests } = await postgresFixture(child);
+      await db.exec("INSERT INTO source_ingestion_state(source_key,last_success_at_utc) VALUES ('realtime:youtube:one','2020-01-01T00:00:00Z')");
+      const { run, fixture } = pipelineFixture();
+      fixture.failSummary = false;
+      fixture.remaining = 1000;
+      fixture.exaEnabled = true;
+      process.env.PUBLICATION_REVIEW_DISABLED = disabled ? "1" : "0";
+      const result = await run();
+      for (const stage of ["beforeSearch", "afterSelection", "leads", "numbers", "exposure"] as const) {
+        assert.equal(result.publicationReview[stage].status, disabled ? "disabled" : "ok");
+      }
+      assert.equal(result.collectionActivity.youtube.windowExceeded, 1);
+      assert.equal(result.collectionActivity.youtube.first503, 3);
+      assert.doesNotMatch(JSON.stringify(result.publicationReview), /example\.org|Alpina|한글 요약/);
+      const cards = (await db.query(
+        "SELECT keyword_id, rank, summary_short, summary_short_en, top_source_url FROM keywords ORDER BY rank",
+      )).rows;
+      assert.equal(cards.length, 20);
+      assert.equal(fixture.summaries, 10);
+      samples.push(JSON.parse(JSON.stringify({ cards, requests, summaries: fixture.summaries,
+        searches: fixture.searchRequests.map(r => [r.plan, r.exaPlan]), health: result.sourceHealth })));
+    });
+  }
+  assert.deepEqual(samples[0], samples[1]);
 });

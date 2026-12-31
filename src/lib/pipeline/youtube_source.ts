@@ -61,11 +61,13 @@ async function fetchFeed(channelId: string, deadline: AbortSignal, sample: Sourc
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
     sample.attempts = attempt + 1;
+    sample.http = undefined;
     const response = await fetch(url, {
       headers: { "User-Agent": "VibeNow/1.0", Accept: "application/atom+xml, application/xml" },
       redirect: "error", cache: "no-store", signal,
     });
     sample.http = response.status;
+    if (attempt === 0) sample.firstHttp = response.status;
     if (response.ok) return (await readLimitedBody(response, 1024 * 1024)).toString("utf8");
     await response.body?.cancel();
     // 503만 한 번 더 시도한다. 서버가 긴 대기를 요청하면 다음 회차에 수집한다.
@@ -73,9 +75,11 @@ async function fetchFeed(channelId: string, deadline: AbortSignal, sample: Sourc
       const retry = response.headers.get("retry-after")?.trim();
       const ms = !retry ? 350 : /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
       if (Number.isFinite(ms) && ms <= 1500) {
-        await wait(Math.max(350, ms), undefined, { signal });
+        sample.retryDelayMs = Math.max(350, ms);
+        await wait(sample.retryDelayMs, undefined, { signal });
         continue;
       }
+      sample.retryDeferred = true;
     }
     throw new Error(`YouTube feed HTTP ${response.status}`);
   }
@@ -136,9 +140,14 @@ export async function collectYoutubeItems(
       collect: (sample) => {
         sample.attempts = 0;
         const cutoff = now - channelHours(channel.channelId) * 3_600_000;
-        return fetchChannel(channel, cutoff, now, deadline, sample);
+        return fetchChannel(channel, cutoff, now, deadline, sample).catch((error: unknown) => {
+          if (deadline.aborted || (error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name))) {
+            sample.timedOut = true;
+          }
+          throw error;
+        });
       },
     })),
-    { concurrency: 4 },
+    { concurrency: 4, measure: true },
   );
 }

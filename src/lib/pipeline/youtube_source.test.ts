@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { collectYoutubeItems, YOUTUBE_CHANNELS } from "./youtube_source";
 
+import { AllPartsFailed } from "./source_report";
+
 const GITHUB = "UC7c3Kb6jYCRj4JOHHZTxKsQ";
 const OTHER = "UC8butISFwT-Wl7EV0hUK0BQ";
 const channelId = (input: Parameters<typeof fetch>[0]) =>
@@ -66,6 +68,12 @@ test("503만 한 번 복구하며 장기 대기 요청, 404, 잘못된 채널은
   };
   const result = await collectYoutubeItems();
   assert.ok(peak > 1 && peak <= 4);
+  assert.equal(result.activity?.attempts, YOUTUBE_CHANNELS.length + 2);
+  assert.equal(result.activity?.first503, 3);
+  assert.equal(result.activity?.retried, 2);
+  assert.equal(result.activity?.recovered, 1);
+  assert.equal(result.activity?.retryDeferred, 1);
+  assert.equal(result.activity?.retryDelayMs, 700);
   assert.equal(result.items.length, 1);
   assert.equal(result.partCount, YOUTUBE_CHANNELS.length);
   assert.equal(result.successfulChannels?.length, YOUTUBE_CHANNELS.length - 4);
@@ -98,4 +106,60 @@ test("일부 채널 장애 뒤엔 그 채널의 마지막 성공 구간만 넓�
   assert.equal(report.items.length, 1);
   assert.equal(report.items[0].link, "https://www.youtube.com/watch?v=abc12345678");
   assert.equal(report.successfulChannels?.filter(row => row.count === 0).length, YOUTUBE_CHANNELS.length - 1);
+});
+
+test("두 번째 200도 피드 검증까지 통과해야 복구다. 빈 피드는 정상으로 센다", async t => {
+  const calls = new Set<string>();
+  const [quiet, invalid] = YOUTUBE_CHANNELS;
+  t.mock.method(global, "fetch", async (input: Parameters<typeof fetch>[0]) => {
+    const id = channelId(input);
+    if ([quiet.channelId, invalid.channelId].includes(id) && !calls.has(id)) {
+      calls.add(id);
+      return new Response(null, { status: 503, headers: { "Retry-After": "0" } });
+    }
+    return feed(id === invalid.channelId ? OTHER : id);
+  });
+  const result = await collectYoutubeItems();
+  assert.equal(result.activity?.retried, 2);
+  assert.equal(result.activity?.retryHttpOk, 2);
+  assert.equal(result.activity?.recovered, 1);
+  assert.equal(result.activity?.emptyFeed, YOUTUBE_CHANNELS.length - 1);
+  assert.equal(result.successfulChannels?.some(r => r.channelId === invalid.channelId), false);
+});
+
+test("모든 채널에서 긴 HTTP 날짜 대기를 요구해도 실패·보류 총계만 남긴다", async t => {
+  const later = new Date(Date.now() + 60_000).toUTCString();
+  t.mock.method(global, "fetch", async () => new Response(null, {
+    status: 503, headers: { "Retry-After": later },
+  }));
+  await assert.rejects(collectYoutubeItems(), e => {
+    assert.ok(e instanceof AllPartsFailed);
+    assert.equal(e.activity?.attempts, YOUTUBE_CHANNELS.length);
+    assert.equal(e.activity?.retryDeferred, YOUTUBE_CHANNELS.length);
+    assert.equal(e.activity?.retried, 0);
+    assert.doesNotMatch(JSON.stringify(e.activity), /UCXZ|http:|OpenAI/);
+    return true;
+  });
+});
+
+test("전체 수집 기한이 지나면 진행 중 요청은 취소하고 대기 채널은 시작하지 않는다", async t => {
+  const deadline = new AbortController();
+  const normal = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => ms === 15_000 ? deadline.signal : normal(ms));
+  let starts = 0;
+  t.mock.method(global, "fetch", async (_input: unknown, init: RequestInit) => {
+    starts++;
+    await new Promise<void>((_, reject) => {
+      init.signal!.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+      if (starts === 4) deadline.abort(new DOMException("Timeout", "TimeoutError"));
+    });
+  });
+  await assert.rejects(collectYoutubeItems(), e => {
+    assert.ok(e instanceof AllPartsFailed);
+    assert.equal(starts, 4);
+    assert.equal(e.activity?.attempts, 4);
+    assert.equal(e.activity?.timedOut, YOUTUBE_CHANNELS.length);
+    assert.equal(e.activity?.neverStarted, YOUTUBE_CHANNELS.length - 4);
+    return true;
+  });
 });

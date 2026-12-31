@@ -1,5 +1,5 @@
 import type { RssItem } from "./rss";
-import { collectParts, SourceDisabledError, type SourceReport } from "./source_report";
+import { collectParts, SourceDisabledError, type SourceReport, type SourceSample } from "./source_report";
 
 // ─── Tracked Repos ───────────────────────────────────────────────────────────
 
@@ -25,6 +25,12 @@ const TRACKED_REPOS: string[] = [
   "open-webui/open-webui", // audit-A#L220 (셀프 호스팅 LLM UI)
 ];
 
+export function isTrackedRelease(url: URL) {
+  return url.hostname === "github.com" && TRACKED_REPOS.some(repo =>
+    url.pathname.toLowerCase().startsWith("/" + repo.toLowerCase() + "/releases/tag/"),
+  );
+}
+
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 interface GithubRelease {
@@ -44,10 +50,13 @@ export const PRERELEASE_MARK = "(pre-release)";
 async function fetchReleases(
   repo: string,
   token: string,
-  cutoff: Date
+  cutoff: Date,
+  sample: SourceSample
 ): Promise<RssItem[]> {
+  const pageSize = 5;
+  sample.attempts = 1;
   const res = await fetch(
-    `https://api.github.com/repos/${repo}/releases?per_page=5`,
+    `https://api.github.com/repos/${repo}/releases?per_page=${pageSize}`,
     {
       headers: {
         Authorization: `Bearer ${token}`,
@@ -58,12 +67,23 @@ async function fetchReleases(
     }
   );
 
+  sample.http = sample.firstHttp = res.status;
   if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined);
     throw new Error(`HTTP ${res.status}`);
   }
 
   const releases: GithubRelease[] = await res.json();
 
+  sample.raw = releases.length;
+  // 필터 전의 첫 페이지만 관찰한다. 다음 페이지를 요청하거나 누락을 단정하지 않는다.
+  const now = Date.now();
+  sample.dated = releases.filter(r => {
+    const published = Date.parse(r.published_at);
+    return published > cutoff.getTime() && published <= now;
+  }).length;
+  sample.releasePage = releases.length < pageSize ? "short"
+    : sample.dated === releases.length ? "possibly_truncated" : "full";
   return releases
     .filter((r) => {
       const pubDate = new Date(r.published_at);
@@ -88,6 +108,7 @@ export async function collectGithubReleaseItems(windowHours = 72): Promise<Sourc
   if (!token) throw new SourceDisabledError("GITHUB_TOKEN not set");
   const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000);
   return collectParts(
-    TRACKED_REPOS.map((repo) => ({ name: repo, collect: () => fetchReleases(repo, token, cutoff) }))
+    TRACKED_REPOS.map((repo) => ({ name: repo, collect: sample => fetchReleases(repo, token, cutoff, sample) })),
+    { measure: true }
   );
 }
