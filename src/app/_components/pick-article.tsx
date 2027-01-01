@@ -1,3 +1,5 @@
+import { editorText } from "@/lib/editor-text";
+import { cache } from "react";
 import { notFound } from "next/navigation";
 import Link from "next/link";
 import { AppCallout, EditorialShell } from "@/app/_components/editorial-shell";
@@ -6,59 +8,51 @@ import type { Metadata } from "next";
 import { getExpertPickById } from "@/lib/db/queries";
 import { stripLeadingTitleLine } from "@/lib/expert-picks-parser";
 
-export const revalidate = 900; // ISR: 15분
+type Params = Promise<{ id: string }>;
 
-export async function generateMetadata({
-  params,
-}: {
-  params: Promise<{ id: string }>;
-}): Promise<Metadata> {
-  const { id } = await params;
-  const numericId = Number.parseInt(id, 10);
-  if (!Number.isFinite(numericId)) return { title: "전문가픽 — Vibenow" };
-
+const getVisiblePick = cache(async (id: string, english: boolean) => {
+  const numericId = Number(id);
+  if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(numericId)) return null;
   const item = await getExpertPickById(numericId);
-  if (!item || !item.enabled) return { title: "전문가픽 — Vibenow" };
+  if (!item || !item.enabled) return null;
+  const text = editorText(item, english);
+  return text ? {...item, ...text} : null;
+});
 
-  const description = stripLeadingTitleLine(item.body_ko, item.title_ko)
-    .trim()
-    .slice(0, 120);
+export async function pickMetadata(params: Params, english: boolean): Promise<Metadata> {
+  const item = await getVisiblePick((await params).id, english);
+  const section = english ? "Editor’s picks" : "전문가픽";
+  if (!item) return { title: section + " — VibeNow" };
+
+  const description = stripLeadingTitleLine(item.displayBody, item.displayTitle).trim().slice(0, 120);
   return {
-    title: `${item.title_ko} — Vibenow 전문가픽`,
+    title: item.displayTitle + " — VibeNow " + section,
     description,
     openGraph: {
-      title: item.title_ko,
+      title: item.displayTitle,
       description,
       type: "article",
-      siteName: "Vibenow",
+      siteName: "VibeNow",
       ...(item.image_url ? { images: [{ url: item.image_url }] } : {}),
     },
   };
 }
 
-export default async function ExpertPickDetailPage({
-  params,
-}: {
-  params: Promise<{ id: string }>;
-}) {
-  const { id } = await params;
-  const numericId = Number.parseInt(id, 10);
-  if (!Number.isFinite(numericId)) notFound();
-
-  const item = await getExpertPickById(numericId);
-  if (!item || !item.enabled) notFound();
+export default async function PickArticle(params: Params, english: boolean) {
+  const item = await getVisiblePick((await params).id, english);
+  if (!item) notFound();
 
   return (
-    <EditorialShell active="picks">
+    <EditorialShell english={english} active="picks">
       <article className={styles.readingWidth}>
         <Link
-          href="/expert-picks"
+          href={english ? "/en/expert-picks" : "/expert-picks"}
           className={styles.back}
         >
-          ← 전문가픽 목록
+          ← {english ? "Editor’s picks" : "전문가픽 목록"}
         </Link>
 
-        <AppCallout>Vibenow 앱에서 전문가픽 더 보기</AppCallout>
+        <AppCallout english={english}>{english ? "Read more editor’s picks in VibeNow" : "VibeNow 앱에서 전문가픽 더 보기"}</AppCallout>
 
         {item.image_url && (
           // eslint-disable-next-line @next/next/no-img-element
@@ -70,7 +64,7 @@ export default async function ExpertPickDetailPage({
         )}
 
         <header className={styles.articleHeader}>
-          <h1 className={styles.pickTitle}>{item.title_ko}</h1>
+          <h1 className={styles.pickTitle}>{item.displayTitle}</h1>
           {item.author_label && (
             <p className={styles.author}>{item.author_label}</p>
           )}
@@ -79,7 +73,7 @@ export default async function ExpertPickDetailPage({
         {/* 원문 줄바꿈을 그대로 보존해 렌더링한다 — trim/정규화 금지.
             (본문 첫 줄의 제목 중복은 stripLeadingTitleLine이 제거한다.) */}
         <p className={styles.articleBody}>
-          {stripLeadingTitleLine(item.body_ko, item.title_ko)}
+          {stripLeadingTitleLine(item.displayBody, item.displayTitle)}
         </p>
 
         {item.link_url && (

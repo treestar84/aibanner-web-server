@@ -8,12 +8,10 @@ import {
   getLatestSnapshotWithKeywords,
 } from "@/lib/db/queries";
 import { filterActiveSnapshotKeywords } from "@/lib/manual-keywords";
-import styles from "./styles.module.css";
+import styles from "./burning.module.css";
 
-export const revalidate = 60;
-
-function formatKST(utcString: string): string {
-  return new Date(utcString).toLocaleString("ko-KR", {
+function formatKST(utcString: string, english: boolean): string {
+  return new Date(utcString).toLocaleString(english ? "en-US" : "ko-KR", {
     timeZone: "Asia/Seoul",
     month: "short",
     day: "numeric",
@@ -43,21 +41,22 @@ function resolveFillRatio(value: number, maxValue: number): number {
   return 0.08;
 }
 
-export default async function BurningPage() {
+export default async function BurningPage(english: boolean) {
+  const prefix = english ? "/en" : "";
   const snapshot = await getLatestSnapshotWithKeywords("realtime");
 
   if (!snapshot) {
     return (
-      <EditorialShell active="burning">
+      <EditorialShell english={english} active="burning">
         <section>
           <Link
-            href="/app"
+            href={prefix + "/app"}
             className={editorial.back}
           >
-            ← 트렌드 목록
+            ← {english ? "Live trends" : "트렌드 목록"}
           </Link>
           <div className={editorial.empty}>
-            <p>아직 타는중 데이터가 없습니다.</p>
+            <p>{english ? "No popular topics are available yet." : "아직 타는중 데이터가 없습니다."}</p>
           </div>
         </section>
       </EditorialShell>
@@ -85,14 +84,14 @@ export default async function BurningPage() {
   );
 
   return (
-    <EditorialShell active="burning">
+    <EditorialShell english={english} active="burning">
       <section>
         <header className="mb-6">
           <Link
-            href="/app"
+            href={prefix + "/app"}
             className={editorial.back}
           >
-            ← 트렌드 목록
+            ← {english ? "Live trends" : "트렌드 목록"}
           </Link>
 
           <div className={styles.banner}>
@@ -100,28 +99,28 @@ export default async function BurningPage() {
               <div>
                 <p className={editorial.eyebrow}>THE HEAT INDEX</p>
                 <h1 className={styles.title}>
-                  타는중 키워드
+                  {english ? "Popular keywords" : "타는중 키워드"}
                 </h1>
                 <p className={editorial.description}>
-                  최근 {lifecycleDays}일 동안 realtime Top 10에 진입한 뒤 조회가 쌓인 키워드
+                  {english ? `Most viewed keywords in the live top 10 over the past ${lifecycleDays === 1 ? "day" : lifecycleDays + " days"}.` : `최근 ${lifecycleDays}일 동안 realtime Top 10에 진입한 뒤 조회가 쌓인 키워드`}
                 </p>
               </div>
               <span className={styles.fireBadge}>LIVE HEAT</span>
             </div>
             <p className={styles.updated}>
-              업데이트: {formatKST(snapshot.updated_at_utc)} KST
+              {english ? "Updated" : "업데이트:"} {formatKST(snapshot.updated_at_utc, english)} KST
             </p>
           </div>
         </header>
 
         {arranged.length === 0 ? (
           <div className={editorial.empty}>
-            최근 {lifecycleDays}일 조회 데이터가 아직 없습니다.
+            {english ? "No recent views yet." : `최근 ${lifecycleDays}일 조회 데이터가 아직 없습니다.`}
           </div>
         ) : (
           <div className={styles.cloud}>
             {arranged.map((item) => {
-              const displayKeyword = item.keyword_ko || item.keyword;
+              const displayKeyword = (english ? item.keyword_en : item.keyword_ko) || item.keyword;
               const fillRatio = resolveFillRatio(item.view_count, maxViewCount);
               const seed = stableHash(item.keyword_id);
               const jitter = seed % 8;
@@ -129,7 +128,8 @@ export default async function BurningPage() {
               return (
                 <Link
                   key={item.keyword_id}
-                  href={`/k/${encodeURIComponent(item.keyword_id)}?from=burning&snapshotId=${encodeURIComponent(item.snapshot_id)}`}
+                  href={`/k/${encodeURIComponent(item.keyword_id)}?from=burning&snapshotId=${encodeURIComponent(item.snapshot_id)}${english ? "&lang=en" : ""}`}
+                  prefetch={false}
                   className={styles.tag}
                   style={
                     {

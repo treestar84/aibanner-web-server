@@ -84,7 +84,7 @@ function pageHarness(overrides: Record<string, unknown> = {}) {
   }
   return {
     calls,
-    page: (route: string) => load(resolve(appRoot, route, "page.tsx")) as PageModule,
+    page: (route: string) => load(resolve(appRoot, route.startsWith("en/") ? "" : "(ko)", route, "page.tsx")) as PageModule,
     async html(route: string, id = "keyword-1", from?: string | string[], snapshotId?: string | string[], lang?: string) {
       const page = this.page(route);
       return renderToStaticMarkup(await page.default({ params: Promise.resolve({ id }), searchParams: Promise.resolve({ from, snapshotId, lang }) }));
@@ -306,4 +306,51 @@ test("English shared previews and article text use the same localized edition", 
   assert.deepEqual(h.calls.filter(c => c.name === "getPublicKeywordForPage").map(c => c.args), [
     [row.keyword_id, row.snapshot_id], [row.keyword_id, row.snapshot_id],
   ]);
+});
+
+test("English index and popular pages retain the snapshot, ranking and English navigation", async () => {
+  const data = keywords.map(kw => ({...kw, keyword_en: kw.keyword, summary_short_en: "Current summary"}));
+  const h = pageHarness({getTopKeywords: data, getHotKeywords: data});
+  for (const route of ["en/app", "en/burning"]) {
+    const html = await h.html(route);
+    assert.ok(html.includes("English 1"));
+    assert.doesNotMatch(html, /[가-힣]/);
+    for (const section of ["app", "burning", "expert-picks"]) {
+      assert.ok(html.includes('href="/en/' + section + '"'));
+    }
+    assert.ok(html.includes("snapshotId=fixture-snapshot&amp;lang=en"));
+    assert.equal(h.page(route).revalidate, h.page(route.slice(3)).revalidate);
+  }
+  assert.ok((await h.html("en/app")).includes("Current summary"));
+  assert.ok((await pageHarness().html("en/app")).includes("English summary unavailable"));
+  assert.ok(!(await h.html("app")).includes("/en/app"));
+});
+
+test("English articles and missing content never advertise Korean navigation", async () => {
+  const row = {...keywords[0], keyword_en: "English", summary_short_en: "Summary"};
+  const h = pageHarness({getPublicKeywordForPage: row});
+  const article = await h.html("en/k/[id]", row.keyword_id, "burning", row.snapshot_id);
+  assert.doesNotMatch(article, /[가-힣]/);
+  assert.match(article, /href="\/en\/burning" class="back"/);
+  assert.match(article, /Get the app/);
+  const empty = pageHarness({getLatestSnapshotWithKeywords:null});
+  for (const route of ["en/app", "en/burning"]) {
+    assert.doesNotMatch(await empty.html(route), /[가-힣]/);
+  }
+  const missing = pageHarness({getPublicKeywordForPage: null});
+  await assert.rejects(missing.html("en/k/[id]", "expired"), (e) => e === notFoundError);
+});
+
+test("English editor listings and previews only expose complete translations", async () => {
+  const translated = {...pick,id:8,title_en:"An editorial",body_en:"English text.",author_label:"VibeNow"};
+  const partial = {...pick,title_en:"Draft",body_en:"한국어"};
+  const h = pageHarness({listExpertPicks:[pick,partial,translated],getExpertPickById:translated});
+  const list = await h.html("en/expert-picks");
+  assert.doesNotMatch(list, /[가-힣]|Draft/);
+  assert.match(list, /\/en\/expert-picks\/8/);
+  assert.doesNotMatch(await h.html("en/expert-picks/[id]","8"), /[가-힣]/);
+  const meta = await h.page("en/expert-picks/[id]").generateMetadata({params:Promise.resolve({id:"8"})});
+  assert.equal(meta.description, translated.body_en);
+  assert.match(await pageHarness().html("en/expert-picks"),/No editor’s picks/);
+  await assert.rejects(pageHarness().html("en/expert-picks/[id]", "7"), (e) => e === notFoundError);
 });

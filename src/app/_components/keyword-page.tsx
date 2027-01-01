@@ -14,17 +14,15 @@ import Image from "next/image";
 import type { Metadata } from "next";
 import { classifySourceCategory } from "@/lib/pipeline/source_category";
 
-export const revalidate = 900; // ISR: 15분
-
 // ─── Metadata ─────────────────────────────────────────────────────────────────
 
-type DetailQuery = { lang?: string | string[]; from?: string | string[]; snapshotId?: string | string[] };
+export type DetailQuery = { lang?: string | string[]; from?: string | string[]; snapshotId?: string | string[] };
 const first = (value?: string | string[]) => Array.isArray(value) ? value[0] : value;
 
 function localized(keyword: NonNullable<Awaited<ReturnType<typeof getPublicKeywordForPage>>>, english: boolean) {
   return {
     displayKeyword: (english ? keyword.keyword_en : keyword.keyword_ko) || keyword.keyword,
-    summary: (english && keyword.summary_short_en) || keyword.summary_short,
+    summary: english ? keyword.summary_short_en?.trim() || "English summary unavailable." : keyword.summary_short,
   };
 }
 
@@ -54,10 +52,10 @@ export async function generateMetadata({
     title: `${displayKeyword} — ${title}`,
     description: summary,
     openGraph: {
-      title: `${displayKeyword} — Vibenow ${title}`,
+      title: `${displayKeyword} — VibeNow ${title}`,
       description: summary,
       type: "article",
-      siteName: "Vibenow",
+      siteName: "VibeNow",
     },
   };
 }
@@ -110,7 +108,7 @@ function SourceCard({ source, english }: { source: Source; english: boolean }) {
           )}
         </div>
         {source.snippet && (
-          <p className={styles.sourceSnippet}>
+          <p className={styles.sourceSnippet} lang={/[가-힣]/.test(source.snippet) ? "ko" : undefined}>
             {source.snippet}
           </p>
         )}
@@ -131,8 +129,8 @@ export default async function KeywordDetailPage({
   const [{ id }, query] = await Promise.all([params, searchParams]);
   const from = first(query.from)?.toLowerCase();
   const isBurningTheme = from === "burning";
-  const backHref = isBurningTheme ? "/burning" : "/app";
   const english = first(query.lang) === "en";
+  const backHref = (english ? "/en" : "") + (isBurningTheme ? "/burning" : "/app");
   const backLabel = english
     ? (isBurningTheme ? "Popular" : "Trends")
     : (isBurningTheme ? "타는중 목록" : "트렌드 목록");
@@ -160,14 +158,14 @@ export default async function KeywordDetailPage({
     .filter((g) => g.items.length > 0);
 
   return (
-    <EditorialShell active={isBurningTheme ? "burning" : "trends"}>
+    <EditorialShell english={english} active={isBurningTheme ? "burning" : "trends"}>
       <article lang={english ? "en" : "ko"} className={styles.readingWidth}>
         {/* Back nav */}
         <Link href={backHref} className={styles.back}>
           ← {backLabel}
         </Link>
 
-        <AppCallout>{english ? "See live AI trends in the Vibenow app" : "Vibenow 앱에서 실시간 AI 트렌드 보기"}</AppCallout>
+        <AppCallout english={english}>{english ? "See live AI trends in the VibeNow app" : "Vibenow 앱에서 실시간 AI 트렌드 보기"}</AppCallout>
 
         {/* Header */}
         <header className={styles.articleHeader}>
@@ -193,6 +191,13 @@ export default async function KeywordDetailPage({
           </p>
         </header>
 
+        {english && (
+          <p className={styles.domain}>
+            AI-generated summary. Check the original sources for details.
+            {sources.some((source) => /[가-힣]/.test((source.title_en || source.title) + (source.snippet || "")))
+              && " Some source material is in Korean."}
+          </p>
+        )}
         {/* Sources by type */}
         <div className={styles.sourceGroups}>
           {grouped.map(({ type, label, items }) => (
