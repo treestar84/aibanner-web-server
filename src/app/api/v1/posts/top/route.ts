@@ -1,10 +1,11 @@
+import { boundedInteger } from "@/lib/api/bounded_integer";
 import { withCommunityEnglish } from "@/lib/community-english";
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "@/lib/db/client";
 import { authorKeyFor } from "@/lib/author-key";
 
 export const runtime = "nodejs";
-export const revalidate = 60;
+export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
   try {
@@ -15,7 +16,7 @@ export async function GET(req: NextRequest) {
         { status: 400 },
       );
     }
-    const limit = Math.min(Number.parseInt(req.nextUrl.searchParams.get("limit") ?? "10", 10) || 10, 10);
+    const limit = boundedInteger(req.nextUrl.searchParams.get("limit"), 10, 1, 10);
 
     // author_nickname은 저장된 컬럼이 없다: user 글은 device_principals를 LEFT JOIN해
     // 조회 시점 닉네임을 붙인다. editor 글, 그리고 관리자가 device 없이 올린
@@ -47,10 +48,11 @@ export async function GET(req: NextRequest) {
       ...withCommunityEnglish(rest),
       author_key: authorKeyFor(author_device_id as string | null),
     }));
-    return NextResponse.json({ items, scope });
+    return NextResponse.json({ items, scope }, {
+      headers: { "Cache-Control": "public, s-maxage=60" },
+    });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Internal server error";
     console.error("[/api/v1/posts/top][GET]", err);
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

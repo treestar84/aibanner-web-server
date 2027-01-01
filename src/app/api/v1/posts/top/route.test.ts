@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { NextRequest } from "next/server";
+import { neonConfig } from "@neondatabase/serverless";
 
 const routeSource = readFileSync(new URL("./route.ts", import.meta.url), "utf8");
 
@@ -36,15 +38,49 @@ test("top endpoint computes is_admin_authored from device presence, without leak
   assert.match(routeSource, /\(dp\.device_id IS NULL\) AS is_admin_authored/);
 });
 
-test("top endpoint caps limit at 10 and revalidates every 60s", () => {
-  assert.match(routeSource, /Math\.min\(Number\.parseInt\(req\.nextUrl\.searchParams\.get\("limit"\) \?\? "10", 10\) \|\| 10, 10\)/);
-  assert.match(routeSource, /export const revalidate = 60;/);
-});
-
 // I7: 이 라우트도 저장소 표준 바깥쪽 try/catch가 없어 DB 오류가 그대로
 // 프레임워크 기본 예외로 새어 나갔다.
 test("the handler is wrapped in the repo's standard outer try/catch", () => {
   assert.match(routeSource, /export async function GET\(req: NextRequest\) \{\s*\n\s*try \{/);
   assert.match(routeSource, /console\.error\("\[\/api\/v1\/posts\/top\]\[GET\]", err\)/);
-  assert.match(routeSource, /return NextResponse\.json\(\{ error: message \}, \{ status: 500 \}\);/);
+  assert.match(routeSource, /return NextResponse\.json\(\{ error: "Internal server error" \}, \{ status: 500 \}\);/);
+});
+
+test("게시글 순위는 요청별로 범위를 확인하고 공개 성공 응답만 60초 캐시한다", async (t) => {
+  const previous = process.env.DATABASE_URL;
+  const previousFetch = neonConfig.fetchFunction;
+  process.env.DATABASE_URL = "postgresql://test:test@localhost/test";
+  t.after(() => {
+    neonConfig.fetchFunction = previousFetch;
+    if (previous === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = previous;
+  });
+  const limits: number[] = [];
+  neonConfig.fetchFunction = async (_url: string, init: RequestInit) => {
+    const { params } = JSON.parse(String(init.body));
+    limits.push(Number(params.at(-1)));
+    return Response.json({ fields: [{ name: "author_device_id", dataTypeID: 25 }], rows: [["private-id"]] });
+  };
+  const { GET, dynamic } = await import("./route");
+  assert.equal(dynamic, "force-dynamic");
+  const request = (args: string) => GET(new NextRequest("https://example.invalid/api/v1/posts/top?" + args));
+  const invalid = await request("limit=10");
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.headers.get("Cache-Control"), null);
+  for (const value of ["-1", "bad", "5", "500"]) {
+    const res = await request("scope=all&limit=" + value);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("Cache-Control"), "public, s-maxage=60");
+    const body = await res.json();
+    assert.equal(body.scope, "all");
+    assert.match(body.items[0].author_key, /^[a-f0-9]{12}$/);
+    assert.doesNotMatch(JSON.stringify(body), /private-id|author_device_id/);
+  }
+  assert.deepEqual(limits, [1, 10, 5, 10]);
+  t.mock.method(console, "error", () => {});
+  neonConfig.fetchFunction = async () => { throw new Error("private-db-error"); };
+  const failed = await request("scope=user");
+  assert.equal(failed.status, 500);
+  assert.equal(failed.headers.get("Cache-Control"), null);
+  assert.doesNotMatch(await failed.text(), /private-db-error/);
 });
