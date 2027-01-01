@@ -1,3 +1,4 @@
+import { publicEditorPick } from "@/lib/editor-text";
 import { NextRequest, NextResponse } from "next/server";
 import { listExpertPicks, getExpertPickMaxUpdatedAt } from "@/lib/db/queries";
 
@@ -23,7 +24,9 @@ export async function GET(req: NextRequest) {
     const limit = parseLimit(req.nextUrl.searchParams.get("limit"));
 
     const ifModifiedSince = req.headers.get("if-modified-since");
-    const maxUpdatedAt = await getExpertPickMaxUpdatedAt();
+    // Old English validators also covered untranslated rows. Send the
+    // filtered list once per CDN cache window, even for a stale client.
+    const maxUpdatedAt = lang === "ko" ? await getExpertPickMaxUpdatedAt() : null;
 
     if (ifModifiedSince && maxUpdatedAt) {
       const clientDate = new Date(ifModifiedSince).getTime();
@@ -34,24 +37,24 @@ export async function GET(req: NextRequest) {
     }
 
     const rows = await listExpertPicks(true, limit);
-    const items = rows.map((r) => ({
-      id: r.id,
-      title: lang === "en" ? r.title_en || r.title_ko : r.title_ko,
-      body: lang === "en" ? r.body_en || r.body_ko : r.body_ko,
-      imageUrl: r.image_url,
-      linkUrl: r.link_url,
-      linkDomain: r.link_domain,
-      authorLabel: r.author_label,
-      viewCount: r.view_count,
-      createdAt: r.created_at,
-    }));
+    let latest = 0;
+    const items = rows.flatMap((row) => {
+      const pick = publicEditorPick(row, lang === "en");
+      if (!pick) return [];
+      if (lang === "en") {
+        const changed = new Date(row.updated_at).getTime();
+        if (Number.isFinite(changed)) latest = Math.max(latest, changed);
+      }
+      return [pick];
+    });
+    const updatedAt = latest > 0 ? new Date(latest).toISOString() : maxUpdatedAt;
 
     const headers: Record<string, string> = {
       "Cache-Control": "public, max-age=3600, s-maxage=3600",
     };
     if (maxUpdatedAt) headers["Last-Modified"] = new Date(maxUpdatedAt).toUTCString();
 
-    return NextResponse.json({ items, updatedAt: maxUpdatedAt }, { headers });
+    return NextResponse.json({ items, updatedAt }, { headers });
   } catch (err) {
     console.error("[/api/v1/expert-picks][GET]", err);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });

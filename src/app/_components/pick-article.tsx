@@ -1,3 +1,5 @@
+import { isArticleLink, articleImage } from "@/lib/article-link";
+import { parsePositivePostId } from "@/lib/community-post";
 import { editorText } from "@/lib/editor-text";
 import { cache } from "react";
 import { notFound } from "next/navigation";
@@ -11,8 +13,8 @@ import { stripLeadingTitleLine } from "@/lib/expert-picks-parser";
 type Params = Promise<{ id: string }>;
 
 const getVisiblePick = cache(async (id: string, english: boolean) => {
-  const numericId = Number(id);
-  if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(numericId)) return null;
+  const numericId = parsePositivePostId(id);
+  if (numericId === null) return null;
   const item = await getExpertPickById(numericId);
   if (!item || !item.enabled) return null;
   const text = editorText(item, english);
@@ -33,7 +35,7 @@ export async function pickMetadata(params: Params, english: boolean): Promise<Me
       description,
       type: "article",
       siteName: "VibeNow",
-      ...(item.image_url ? { images: [{ url: item.image_url }] } : {}),
+      ...(isArticleLink(item.image_url) ? { images: [{ url: item.image_url }] } : {}),
     },
   };
 }
@@ -57,7 +59,7 @@ export default async function PickArticle(params: Params, english: boolean) {
         {item.image_url && (
           // eslint-disable-next-line @next/next/no-img-element
           <img
-            src={item.image_url}
+            src={articleImage(item.image_url)}
             alt=""
             className={styles.pickHero}
           />
@@ -76,7 +78,7 @@ export default async function PickArticle(params: Params, english: boolean) {
           {stripLeadingTitleLine(item.displayBody, item.displayTitle)}
         </p>
 
-        {item.link_url && (
+        {isArticleLink(item.link_url) && (
           <a
             href={item.link_url}
             target="_blank"

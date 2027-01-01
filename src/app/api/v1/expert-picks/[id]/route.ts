@@ -1,3 +1,5 @@
+import { parsePositivePostId } from "@/lib/community-post";
+import { publicEditorPick } from "@/lib/editor-text";
 import { NextRequest, NextResponse } from "next/server";
 import { getExpertPickById } from "@/lib/db/queries";
 
@@ -11,27 +13,15 @@ export async function GET(
   try {
     const lang = req.nextUrl.searchParams.get("lang") === "en" ? "en" : "ko";
     const { id: idParam } = await params;
-    const id = Number.parseInt(idParam, 10);
-    if (!Number.isFinite(id)) {
+    const id = parsePositivePostId(idParam);
+    if (id === null) {
       return NextResponse.json({ error: "Invalid id" }, { status: 400 });
     }
 
     const item = await getExpertPickById(id);
-    if (!item || !item.enabled) {
-      return NextResponse.json({ error: "Not found" }, { status: 404 });
-    }
-
-    return NextResponse.json({
-      id: item.id,
-      title: lang === "en" ? item.title_en || item.title_ko : item.title_ko,
-      body: lang === "en" ? item.body_en || item.body_ko : item.body_ko,
-      imageUrl: item.image_url,
-      linkUrl: item.link_url,
-      linkDomain: item.link_domain,
-      authorLabel: item.author_label,
-      viewCount: item.view_count,
-      createdAt: item.created_at,
-    });
+    const pick = item && publicEditorPick(item, lang === "en");
+    if (!pick) return NextResponse.json({ error: "Not found" }, { status: 404 });
+    return NextResponse.json(pick);
   } catch (err) {
     console.error("[/api/v1/expert-picks/[id]][GET]", err);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
