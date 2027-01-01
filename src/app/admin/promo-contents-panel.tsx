@@ -1,5 +1,6 @@
 "use client";
 
+import { hasEnglishPromo } from "@/lib/promo-language";
 import { useCallback, useEffect, useState, type SyntheticEvent } from "react";
 
 interface PromoItem {
@@ -258,6 +259,8 @@ export function PromoContentsPanel() {
   // 기본 필드
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
+  const [titleEn, setTitleEn] = useState("");
+  const [bodyEn, setBodyEn] = useState("");
   const [imageUrl, setImageUrl] = useState("");
 
   // 고급 필드
@@ -308,6 +311,9 @@ export function PromoContentsPanel() {
           titleKo: title.trim(),
           subtitleKo: subtitle,
           bodyKo: body.trim(),
+          titleEn: titleEn.trim(),
+          subtitleEn: extractFirstSentence(bodyEn),
+          bodyEn: bodyEn.trim(),
           imageUrl: imageUrl.trim(),
           tag: tag.trim() || "NEW",
           tagColor,
@@ -324,6 +330,8 @@ export function PromoContentsPanel() {
       }
       setTitle("");
       setBody("");
+      setTitleEn("");
+      setBodyEn("");
       setImageUrl("");
       setTag("NEW");
       setTagColor("#7C3AED");
@@ -396,6 +404,19 @@ export function PromoContentsPanel() {
               placeholder="프로모션 내용을 입력하세요 (첫 문장이 부제목으로 사용됩니다)"
             />
           </div>
+
+          <fieldset className="grid gap-2 rounded border border-zinc-700 p-3">
+            <legend className="px-1 text-sm font-semibold">영어판 공지 (선택)</legend>
+            <p className="text-xs text-zinc-400">둘 다 비우면 한국어판에만 표시됩니다. 영문 제목과 본문을 입력할 경우 공통 태그도 영어로 작성해 주세요.</p>
+            <label className="text-xs text-zinc-300">영문 제목
+              <input lang="en" className="mt-1 w-full rounded bg-zinc-950 px-3 py-2"
+                value={titleEn} onChange={e => setTitleEn(e.target.value)} required={!!bodyEn.trim()} />
+            </label>
+            <label className="text-xs text-zinc-300">영문 본문
+              <textarea lang="en" className="mt-1 w-full rounded bg-zinc-950 px-3 py-2 min-h-[100px]"
+                value={bodyEn} onChange={e => setBodyEn(e.target.value)} required={!!titleEn.trim()} />
+            </label>
+          </fieldset>
 
           <div>
             <label className="block text-xs font-semibold text-zinc-300 mb-1.5">
@@ -563,6 +584,7 @@ export function PromoContentsPanel() {
                   </td>
                   <td className="px-3 py-2.5 text-zinc-200 font-medium">
                     {item.title_ko}
+                    <span className="ml-2 text-xs text-zinc-400">{hasEnglishPromo(item) ? "한국어 · 영어" : "한국어 전용"}</span>
                   </td>
                   <td className="px-3 py-2.5 text-center text-zinc-400">
                     {item.sort_order}

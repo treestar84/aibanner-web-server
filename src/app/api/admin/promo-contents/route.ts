@@ -1,3 +1,4 @@
+import { englishPromoInput } from "@/lib/promo-language";
 import { NextRequest, NextResponse } from "next/server";
 import { listPromoContents, insertPromoContent } from "@/lib/db/queries";
 import { requireAdminRequest } from "@/lib/admin-auth";
@@ -43,16 +44,18 @@ export async function POST(req: NextRequest) {
       ? body.subtitleKo
       : bodyKo.trim().match(/^.+?[.!?。]\s*/)?.[0]?.trim() || bodyKo.slice(0, 80);
 
+    const english = englishPromoInput(body, bodyKo);
+    if (!english) {
+      return NextResponse.json({ error: "영문 제목과 본문을 함께 입력하고 공통 태그와 영문 문구를 확인해 주세요." }, {status: 400});
+    }
     const item = await insertPromoContent({
       slug,
       tag: typeof body.tag === "string" ? body.tag : "INFO",
       tagColor: typeof body.tagColor === "string" ? body.tagColor : "#7C3AED",
       titleKo,
-      titleEn: typeof body.titleEn === "string" && body.titleEn ? body.titleEn : titleKo,
+      ...english,
       subtitleKo,
-      subtitleEn: typeof body.subtitleEn === "string" && body.subtitleEn ? body.subtitleEn : subtitleKo,
       bodyKo,
-      bodyEn: typeof body.bodyEn === "string" && body.bodyEn ? body.bodyEn : bodyKo,
       imageUrl: typeof body.imageUrl === "string" ? body.imageUrl : "",
       gradientFrom: typeof body.gradientFrom === "string" ? body.gradientFrom : "#7C3AED",
       gradientTo: typeof body.gradientTo === "string" ? body.gradientTo : "#4F46E5",

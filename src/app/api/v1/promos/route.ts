@@ -1,3 +1,4 @@
+import { hasEnglishPromo, publicPromos } from "@/lib/promo-language";
 import { NextRequest, NextResponse } from "next/server";
 import { listPromoContents, getPromoMaxUpdatedAt } from "@/lib/db/queries";
 
@@ -7,6 +8,20 @@ export const revalidate = 3600; // 1시간
 export async function GET(req: NextRequest) {
   try {
     const lang = req.nextUrl.searchParams.get("lang") === "en" ? "en" : "ko";
+
+    // The old English validator was derived from Korean rows as well.
+    // Return a fresh filtered body for legacy English clients. The CDN
+    // still caches by language. A single read is enough on this path.
+    if (lang === "en") {
+      const rows = await listPromoContents(true);
+      const items = publicPromos(rows, lang);
+      const latest = Math.max(0, ...rows.filter(hasEnglishPromo)
+        .map(row => new Date(row.updated_at).getTime()).filter(Number.isFinite));
+      const updatedAt = latest ? new Date(latest).toISOString() : null;
+      return NextResponse.json({ items, updatedAt }, {
+        headers: { "Cache-Control": "public, max-age=3600, s-maxage=3600" },
+      });
+    }
 
     // If-Modified-Since 체크
     const ifModifiedSince = req.headers.get("if-modified-since");
@@ -22,20 +37,7 @@ export async function GET(req: NextRequest) {
 
     const rows = await listPromoContents(true);
 
-    const items = rows.map((r) => ({
-      id: r.id,
-      slug: r.slug,
-      tag: r.tag,
-      tagColor: r.tag_color,
-      title: lang === "en" ? r.title_en : r.title_ko,
-      subtitle: lang === "en" ? r.subtitle_en : r.subtitle_ko,
-      body: lang === "en" ? r.body_en : r.body_ko,
-      imageUrl: r.image_url,
-      gradientFrom: r.gradient_from,
-      gradientTo: r.gradient_to,
-      iconName: r.icon_name,
-      linkUrl: r.link_url,
-    }));
+    const items = publicPromos(rows, lang);
 
     const headers: Record<string, string> = {
       "Cache-Control": "public, max-age=3600, s-maxage=3600",

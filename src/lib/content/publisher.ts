@@ -1,3 +1,4 @@
+import { publicPromos } from "@/lib/promo-language";
 import { contentBundlesEnabled } from "@/lib/deferred-rollout";
 import { readLimitedBody, safeFetchBytes } from "../safe-fetch";
 import { randomUUID } from "node:crypto";
@@ -356,20 +357,7 @@ export async function publishContentBundles() {
         promos: makeSection(
           {
             updatedAt: promoUpdated,
-            items: promos.map((r) => ({
-              id: r.id,
-              slug: r.slug,
-              tag: r.tag,
-              tagColor: r.tag_color,
-              title: lang === "en" ? r.title_en : r.title_ko,
-              subtitle: lang === "en" ? r.subtitle_en : r.subtitle_ko,
-              body: lang === "en" ? r.body_en : r.body_ko,
-              imageUrl: r.image_url,
-              gradientFrom: r.gradient_from,
-              gradientTo: r.gradient_to,
-              iconName: r.icon_name,
-              linkUrl: r.link_url,
-            })),
+            items: publicPromos(promos, lang),
           },
           promoUpdated || snapshot.updated_at_utc,
         ),
