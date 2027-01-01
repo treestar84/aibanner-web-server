@@ -1,3 +1,4 @@
+import { isArticleLink } from "@/lib/article-link";
 import { withModelUsage } from "./model_usage";
 import { observe, reviewPublication } from "./publication_review";
 import { matchedSubject, reviewStories } from "./story_review";
@@ -920,7 +921,7 @@ async function processKeyword(
     });
   // 요약·대표 기사 선정에 사용하는 자료를 상세 화면에 실제로 저장할 범위로 맞춘다.
   const sourceEntries = Object.entries(sourcesMap).flatMap(([type, typeItems]) =>
-    typeItems.slice(0, 8).map((source) => ({ type: type as "news" | "social" | "data", source }))
+    typeItems.slice(0, 8).filter(source => isArticleLink(source.url)).map((source) => ({ type: type as "news" | "social" | "data", source }))
   );
   const allSources = sourceEntries.map(({ source }) => source);
 

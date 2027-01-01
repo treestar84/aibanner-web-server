@@ -1,3 +1,4 @@
+import { articleImage, isArticleLink } from "@/lib/article-link";
 import { publicPromos } from "@/lib/promo-language";
 import { contentBundlesEnabled } from "@/lib/deferred-rollout";
 import { readLimitedBody, safeFetchBytes } from "../safe-fetch";
@@ -81,13 +82,13 @@ function trendItem(kw: Keyword, lang: "ko" | "en") {
       url: kw.top_source_url,
       title,
     }),
-    topSource: kw.top_source_url
+    topSource: isArticleLink(kw.top_source_url)
       ? {
           title,
           url: kw.top_source_url,
           source: kw.top_source_domain,
           snippet: null,
-          imageUrl: kw.top_source_image_url,
+          imageUrl: articleImage(kw.top_source_image_url),
         }
       : null,
     deeplinks: buildSnsDeeplinks(keyword),
@@ -241,7 +242,7 @@ export async function publishContentBundles() {
     const snapshotIds = [...new Set(detailed.map((k) => k.snapshot_id))];
     const sourceRows =
       (await sql`SELECT * FROM sources WHERE snapshot_id=ANY(${snapshotIds}::text[]) AND keyword_id=ANY(${detailed.map((k) => k.keyword_id)}::text[])`) as Source[];
-    const sources = sourceRows.map(normalizeStoredSourceDate);
+    const sources = sourceRows.filter(row => isArticleLink(row.url)).map(normalizeStoredSourceDate);
     const sparklines = await getKeywordSparklines(
       detailed.map((k) => k.keyword_id),
     );

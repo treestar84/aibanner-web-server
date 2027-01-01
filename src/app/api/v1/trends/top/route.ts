@@ -1,3 +1,4 @@
+import { articleImage, isArticleLink } from "@/lib/article-link";
 import { NextRequest, NextResponse } from "next/server";
 import {
   getActiveManualKeywordIds,
@@ -84,13 +85,13 @@ export async function GET(req: NextRequest) {
         },
         evidenceId: evidenceId(kw.evidence_urls),
         summaryShort: lang === "en" ? kw.summary_short_en || kw.summary_short : kw.summary_short,
-        topSource: kw.top_source_url
+        topSource: isArticleLink(kw.top_source_url)
           ? {
               title: localizedTopTitle,
               url: kw.top_source_url,
               source: kw.top_source_domain,
               snippet: null,
-              imageUrl: kw.top_source_image_url ?? "/images/default-thumbnail.png",
+              imageUrl: articleImage(kw.top_source_image_url),
             }
           : null,
         // Phase 3 §5.2.6: SNS·검색 deeplink 4종 (keyword detail 응답과 동일 shape)

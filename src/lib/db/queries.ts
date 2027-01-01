@@ -1,3 +1,4 @@
+import { articleImage, isArticleLink } from "@/lib/article-link";
 import { snapshotPublicationEnabled, snapshotPublicationReadsEnabled } from "@/lib/deferred-rollout";
 import { knownPublicationTime, publicationDateHealth } from "@/lib/pipeline/source_publication_time";
 import { literalSearchPattern } from "@/lib/search-catalog";
@@ -1297,7 +1298,7 @@ export async function getRankHistory(
 // ─── Source queries ───────────────────────────────────────────────────────────
 
 export function normalizeStoredSourceDate(source: Source): Source {
-  return { ...source, published_at_utc: knownPublicationTime(source.published_at_utc, source.created_at) };
+  return { ...source, image_url: articleImage(source.image_url), published_at_utc: knownPublicationTime(source.published_at_utc, source.created_at) };
 }
 
 export async function getSourcesByKeyword(
@@ -1320,7 +1321,7 @@ export async function getSourcesByKeyword(
       END,
       id ASC
   `) as Source[];
-  return rows.map(normalizeStoredSourceDate);
+  return rows.filter(row => isArticleLink(row.url)).map(normalizeStoredSourceDate);
 }
 
 function writeKeywordDailyStats(aggregateDays: number) {

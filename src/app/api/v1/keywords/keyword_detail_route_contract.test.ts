@@ -37,6 +37,7 @@ test("unversioned detail follows the last valid summary and its sources without 
       ('different','other','Other',4,'other','other');
     INSERT INTO sources (snapshot_id, keyword_id, type, title, url, domain, image_url) VALUES
       ('earlier','marlin_4b','news','earlier','https://example.org/first','example.org','/first.png'),
+      ('earlier','marlin_4b','news','malformed','https://reader@example.org/ambiguous','example.org','/unsafe.png'),
       ('latest','marlin_4b','news','latest','https://example.org/second','example.org','/second.png');
   `);
   const read = (id: string, suffix = "") => GET(
@@ -68,6 +69,7 @@ test("unversioned detail follows the last valid summary and its sources without 
     assert.equal(story.rank, 5);
     assert.equal(story.snapshotId, web?.snapshot_id);
     assert.equal(story.summary, lang === "ko" ? web?.summary_short : web?.summary_short_en);
+    assert.equal(story.sources[0].items.length, 1);
     assert.equal(story.sources[0].items[0].url, "https://example.org/first");
   }
   const fixed = await (await read("marlin_4b", "&snapshotId=latest")).json();
