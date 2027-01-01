@@ -95,3 +95,17 @@ test("긴 글은 문장이 끝나는 자리에서 자른다", () => {
   assert.equal(trimToSentence("버전 5.6이 나왔습니다. 끝.", 14), "버전 5.6이 나왔습니다.");
   assert.equal(trimToSentence("마침표가 없는 아주 긴 글", 8), "마침표가 없는…");
 });
+
+test("feed timestamps and the processing date do not become evidence of a launch date", async () => {
+  const input = {
+    ...INPUT,
+    articles: INPUT.articles.map(article => ({ ...article, publishedAt: "2027-01-01T05:00:00Z" })),
+    background: [{ title: "Report", domain: "example.org", text: "", publishedAt: "2027-01-02T05:00:00Z" }],
+  };
+  const { bodies } = await withReplies([reply(GOOD_KO)], () => writeTopicSummary(input));
+  assert.equal(bodies.length, 1);
+  const [system, user] = bodies[0].messages as Array<{ content: string }>;
+  assert.doesNotMatch(user.content, /Today:|2027-01-0[12]/);
+  assert.match(user.content, /December 20, 2026/);
+  assert.match(system.content, /event date/i);
+});
