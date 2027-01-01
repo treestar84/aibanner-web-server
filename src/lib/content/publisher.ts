@@ -1,3 +1,4 @@
+import { editionSummary, editionTags } from "@/lib/edition-copy";
 import { articleImage, isArticleLink } from "@/lib/article-link";
 import { publicPromos } from "@/lib/promo-language";
 import { contentBundlesEnabled } from "@/lib/deferred-rollout";
@@ -73,9 +74,7 @@ function trendItem(kw: Keyword, lang: "ko" | "en") {
       internal: kw.score_internal,
     },
     summaryShort:
-      lang === "en"
-        ? kw.summary_short_en || kw.summary_short
-        : kw.summary_short,
+      editionSummary(kw, lang === "en"),
     primaryType: normalizePrimaryType(kw.primary_type, {
       type: kw.primary_type,
       domain: kw.top_source_domain,
@@ -124,16 +123,7 @@ function detail(
     });
     groups.set(type, group);
   }
-  let bullets: unknown = [];
-  try {
-    bullets = JSON.parse(
-      lang === "en"
-        ? kw.bullets_en || kw.bullets_ko || "[]"
-        : kw.bullets_ko || "[]",
-    );
-  } catch {
-    /* malformed optional bullets */
-  }
+  const bullets = editionTags(kw, lang === "en");
   return {
     snapshotId: kw.snapshot_id,
     id: kw.keyword_id,

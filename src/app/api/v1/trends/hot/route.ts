@@ -1,3 +1,4 @@
+import { editionSummary } from "@/lib/edition-copy";
 import { articleImage, isArticleLink } from "@/lib/article-link";
 import { boundedInteger, keywordViewLifecycleDays } from "@/lib/api/bounded_integer";
 import { NextRequest, NextResponse } from "next/server";
@@ -73,7 +74,7 @@ export async function GET(req: NextRequest) {
             isNew: kw.is_new,
             viewCount: kw.view_count,
             lastViewedAt: kw.last_viewed_at,
-            summaryShort: lang === "en" ? (kw.summary_short_en || kw.summary_short) : kw.summary_short,
+            summaryShort: editionSummary(kw, lang === "en"),
             primaryType: normalizePrimaryType(kw.primary_type, {
               type: kw.primary_type,
               domain: kw.top_source_domain,

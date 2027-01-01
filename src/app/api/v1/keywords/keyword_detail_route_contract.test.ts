@@ -27,6 +27,7 @@ test("unversioned detail follows the last valid summary and its sources without 
       ('earlier','present','Original',2,'원문','early'),
       ('earlier','marlin_4b','Marlin-4B',5,'이전 요약','first summary'),
       ('latest','marlin_4b','Marlin-4B',15,'',''),
+      ('earlier','untranslated','Research',6,'한국어만',''),
       ('latest','grouped','Grouped',17,'현재 요약','current detail'),
       ('earlier','popular','Popular',1,'요약','summary'),
       ('earlier','low','Low',11,'low','low'),
@@ -44,6 +45,10 @@ test("unversioned detail follows the last valid summary and its sources without 
     new NextRequest("https://example.test/api/v1/keywords/" + id + "?lang=en" + suffix),
     { params: Promise.resolve({ id }) },
   );
+  await db.exec("UPDATE keywords SET bullets_ko = '[\"#한국어\"]', bullets_en = '' WHERE keyword_id = 'untranslated'");
+  const untranslated = await (await read("untranslated", "&snapshotId=earlier")).json();
+  assert.equal(untranslated.summary, "English summary unavailable.");
+  assert.deepEqual(untranslated.bullets, []);
   const current = await (await read("present", "&snapshotId=latest")).json();
   assert.equal(current.snapshotId, "latest");
   assert.equal(current.rank, 18);

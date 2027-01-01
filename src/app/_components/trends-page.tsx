@@ -1,3 +1,4 @@
+import { editionSummary } from "@/lib/edition-copy";
 import { buildFreshness } from "@/lib/api/freshness";
 import { filterActiveSnapshotKeywords, isManualKeywordId } from "@/lib/manual-keywords";
 import { getActiveManualKeywordIds, getLatestSnapshotWithKeywords, getTopKeywords } from "@/lib/db/queries";
@@ -104,7 +105,7 @@ export default async function TrendsPage(english: boolean) {
                       <h2>{displayKeyword}</h2>
                       <DeltaBadge delta={kw.delta_rank} isNew={kw.is_new} />
                     </div>
-                    <p className={styles.summary}>{english ? kw.summary_short_en?.trim() || "English summary unavailable." : kw.summary_short}</p>
+                    <p className={styles.summary}>{english ? editionSummary(kw, true) || "English summary unavailable." : kw.summary_short}</p>
                     {kw.top_source_domain && <p className={styles.domain}>{kw.top_source_domain}</p>}
                   </div>
                   {kw.top_source_image_url && (

@@ -1,3 +1,4 @@
+import { editionSummary } from "@/lib/edition-copy";
 import { articleImage, isArticleLink } from "@/lib/article-link";
 import { NextRequest, NextResponse } from "next/server";
 import {
@@ -84,7 +85,7 @@ export async function GET(req: NextRequest) {
           internal: kw.score_internal,
         },
         evidenceId: evidenceId(kw.evidence_urls),
-        summaryShort: lang === "en" ? kw.summary_short_en || kw.summary_short : kw.summary_short,
+        summaryShort: editionSummary(kw, lang === "en"),
         topSource: isArticleLink(kw.top_source_url)
           ? {
               title: localizedTopTitle,

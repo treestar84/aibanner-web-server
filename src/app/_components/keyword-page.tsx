@@ -1,3 +1,4 @@
+import { editionSummary } from "@/lib/edition-copy";
 import { cache } from "react";
 import { isManualKeywordId } from "@/lib/manual-keywords";
 import { notFound } from "next/navigation";
@@ -22,7 +23,7 @@ const first = (value?: string | string[]) => Array.isArray(value) ? value[0] : v
 function localized(keyword: NonNullable<Awaited<ReturnType<typeof getPublicKeywordForPage>>>, english: boolean) {
   return {
     displayKeyword: (english ? keyword.keyword_en : keyword.keyword_ko) || keyword.keyword,
-    summary: english ? keyword.summary_short_en?.trim() || "English summary unavailable." : keyword.summary_short,
+    summary: english ? editionSummary(keyword, true) || "English summary unavailable." : keyword.summary_short,
   };
 }
 

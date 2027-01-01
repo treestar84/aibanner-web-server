@@ -1,3 +1,4 @@
+import { editionSummary, editionTags } from "@/lib/edition-copy";
 import { NextRequest, NextResponse } from "next/server";
 import {
   getActiveManualKeywordIds,
@@ -89,18 +90,7 @@ export async function GET(
         ? keyword.keyword_en || keyword.keyword
         : keyword.keyword_ko || keyword.keyword;
 
-    const bulletsRaw =
-      lang === "en"
-        ? keyword.bullets_en || keyword.bullets_ko || "[]"
-        : keyword.bullets_ko || "[]";
-    let bullets: string[] = [];
-    try {
-      bullets = JSON.parse(bulletsRaw);
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) {
-        throw error;
-      }
-    }
+    const bullets = editionTags(keyword, lang === "en");
 
     // Phase 3 §5.2.6 (PRD 2026-04-23): SNS·검색 deeplink 4종.
     // localizedKeyword(현재 lang에 맞춘 표기) 기준으로 검색 URL을 만든다.
@@ -114,9 +104,7 @@ export async function GET(
         keyword: localizedKeyword,
         updatedAt: keyword.created_at,
         summary:
-          lang === "en"
-            ? keyword.summary_short_en || keyword.summary_short
-            : keyword.summary_short,
+          editionSummary(keyword, lang === "en"),
         bullets,
         sources: grouped,
         deeplinks,

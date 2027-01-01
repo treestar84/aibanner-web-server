@@ -1,3 +1,4 @@
+import { editionSummary } from "@/lib/edition-copy";
 import { NextRequest, NextResponse } from "next/server";
 import {
   getActiveManualKeywordIds,
@@ -101,7 +102,7 @@ export async function GET(req: NextRequest) {
         id: keyword.keyword_id,
         keyword: localizedKeyword,
         updatedAt: keyword.created_at,
-        summary: lang === "en" ? keyword.summary_short_en || keyword.summary_short : keyword.summary_short,
+        summary: editionSummary(keyword, lang === "en"),
         bullets: [],
         sources: grouped,
         deeplinks: buildSnsDeeplinks(localizedKeyword),
