@@ -1,4 +1,4 @@
-import { articleImage } from "@/lib/article-link";
+import { webArticleImage } from "@/lib/article-link";
 import { editorText } from "@/lib/editor-text";
 import Link from "next/link";
 import { EditorialShell } from "@/app/_components/editorial-shell";
@@ -52,7 +52,8 @@ export default async function ExpertPicksPage(english: boolean) {
                 {item.image_url && (
                   // eslint-disable-next-line @next/next/no-img-element
                   <img
-                    src={articleImage(item.image_url)}
+                    src={webArticleImage(item.image_url)}
+                    referrerPolicy="no-referrer"
                     alt=""
                     className={styles.pickImage}
                   />

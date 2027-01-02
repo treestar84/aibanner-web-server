@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { articleImage, isArticleLink } from "./article-link";
+import { articleImage, isArticleLink, webArticleImage } from "./article-link";
 
 test("article links reject ambiguous authorities but keep handles in paths", () => {
   for (const url of [
@@ -22,4 +22,12 @@ test("placeholder images remain local and do not load a malformed remote URI", (
   for (const value of [null, "", "//example.org/1.png", "/\\host/1.png", "https://user@example.org/a"]) {
     assert.equal(articleImage(value), "/images/default-thumbnail.png");
   }
+});
+
+test("web thumbnails use secure media and keep original HTTP articles reachable", () => {
+  assert.equal(webArticleImage(" http://example.org/image.jpg "), "/images/default-thumbnail.png");
+  assert.equal(webArticleImage("HTTPS://example.org/image.jpg"), "HTTPS://example.org/image.jpg");
+  assert.equal(webArticleImage("//unknown.example/image.jpg"), "/images/default-thumbnail.png");
+  assert.equal(webArticleImage("/images/stock.png"), "/images/stock.png");
+  assert.equal(isArticleLink("http://example.org/original"), true);
 });

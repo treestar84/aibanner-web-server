@@ -1,4 +1,4 @@
-import { isArticleLink, articleImage } from "@/lib/article-link";
+import { isArticleLink, webArticleImage } from "@/lib/article-link";
 import { parsePositivePostId } from "@/lib/community-post";
 import { editorText } from "@/lib/editor-text";
 import { cache } from "react";
@@ -26,6 +26,7 @@ export async function pickMetadata(params: Params, english: boolean): Promise<Me
   const section = english ? "Editor’s picks" : "전문가픽";
   if (!item) return { title: section + " — VibeNow" };
 
+  const image = webArticleImage(item.image_url);
   const description = stripLeadingTitleLine(item.displayBody, item.displayTitle).trim().slice(0, 120);
   return {
     title: item.displayTitle + " — VibeNow " + section,
@@ -35,7 +36,7 @@ export async function pickMetadata(params: Params, english: boolean): Promise<Me
       description,
       type: "article",
       siteName: "VibeNow",
-      ...(isArticleLink(item.image_url) ? { images: [{ url: item.image_url }] } : {}),
+      ...(isArticleLink(image) ? { images: [{ url: image }] } : {}),
     },
   };
 }
@@ -59,7 +60,8 @@ export default async function PickArticle(params: Params, english: boolean) {
         {item.image_url && (
           // eslint-disable-next-line @next/next/no-img-element
           <img
-            src={articleImage(item.image_url)}
+            src={webArticleImage(item.image_url)}
+            referrerPolicy="no-referrer"
             alt=""
             className={styles.pickHero}
           />

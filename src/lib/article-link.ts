@@ -16,3 +16,11 @@ export function articleImage(value: string | null | undefined): string {
   if (value && /^\/(?!\/)/.test(value) && !/[\p{Cc}\\]/u.test(value)) return value;
   return isArticleLink(value) ? value : "/images/default-thumbnail.png";
 }
+
+// The HTTPS site should not issue mixed-content image requests. Keep legacy
+// publisher links (including http) usable when the reader opens the article.
+export function webArticleImage(value: string | null | undefined): string {
+  const image = articleImage(value).trim();
+  return image.startsWith("/") || /^https:\/\//i.test(image)
+    ? image : "/images/default-thumbnail.png";
+}

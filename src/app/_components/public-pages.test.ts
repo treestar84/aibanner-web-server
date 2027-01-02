@@ -360,3 +360,24 @@ test("English editor listings and previews only expose complete translations", a
   assert.match(await pageHarness().html("en/expert-picks"),/No editor’s picks/);
   await assert.rejects(pageHarness().html("en/expert-picks/[id]", "7"), (e) => e === notFoundError);
 });
+
+test("news and editor images omit the referring page and avoid mixed content in both languages", async () => {
+  const item = { ...pick, title_en: "Weekly roundup", body_en: "Latest stories" };
+  const h = pageHarness({
+    listExpertPicks: [item], getExpertPickById: item,
+    getSourcesByKeyword: [{ type: "news", domain: "source.example", title: "Original",
+      url: "http://source.example/original", image_url: "https://source.example/image.webp" }],
+    getTopKeywords: [{ ...keywords[0], top_source_image_url: "http://media.example/image.jpg" }, keywords[2]],
+  });
+  for (const prefix of ["", "en/"]) {
+    for (const route of ["app", "k/[id]", "expert-picks", "expert-picks/[id]"]) {
+      const html = await h.html(prefix + route, route.startsWith("expert-") ? "7" : "keyword-1");
+      const imgs = html.match(/<img [^>]+>/gi) || [];
+      assert.ok(imgs.length, prefix + route);
+      assert.ok(imgs.every(tag => /referrerpolicy="no-referrer"/i.test(tag)));
+      assert.doesNotMatch(html, /http:\/\/media\.example/);
+      if (route === "app") assert.match(html, /\/images\/default-thumbnail\.png/);
+      if (route === "k/[id]") assert.match(html, /href="http:\/\/source\.example\/original"/);
+    }
+  }
+});

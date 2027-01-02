@@ -1,3 +1,4 @@
+import { webArticleImage } from "@/lib/article-link";
 import { editionSummary } from "@/lib/edition-copy";
 import { buildFreshness } from "@/lib/api/freshness";
 import { filterActiveSnapshotKeywords, isManualKeywordId } from "@/lib/manual-keywords";
@@ -111,7 +112,8 @@ export default async function TrendsPage(english: boolean) {
                   {kw.top_source_image_url && (
                     <div className={styles.thumbnail}>
                       <Image
-                        src={kw.top_source_image_url}
+                        src={webArticleImage(kw.top_source_image_url)}
+                        referrerPolicy="no-referrer"
                         alt={displayKeyword}
                         width={56}
                         height={56}

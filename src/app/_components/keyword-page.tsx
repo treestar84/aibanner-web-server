@@ -1,3 +1,4 @@
+import { webArticleImage } from "@/lib/article-link";
 import { editionSummary } from "@/lib/edition-copy";
 import { cache } from "react";
 import { isManualKeywordId } from "@/lib/manual-keywords";
@@ -86,7 +87,8 @@ function SourceCard({ source, english }: { source: Source; english: boolean }) {
     >
       <div className={styles.sourceImage}>
         <Image
-          src={source.image_url}
+          src={webArticleImage(source.image_url)}
+          referrerPolicy="no-referrer"
           alt={displayTitle}
           width={64}
           height={48}
