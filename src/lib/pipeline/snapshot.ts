@@ -30,6 +30,7 @@ import { collectHuggingFaceItems } from "./huggingface_source";
 import { collectVendorAnnouncementItems } from "./vendor_announcements_source";
 import { collectBlueskyItems } from "./bluesky_source";
 import { collectKoraiaItems } from "./koraia_source";
+import { withReviewedSpellings } from "./product_spelling";
 import { isAllowedEvidence } from "./keyword_boost_policy";
 import type { RssItem } from "./rss";
 import { normalizeKeywords, type NormalizedKeyword } from "./keywords";
@@ -1426,7 +1427,7 @@ async function runSnapshotPipelineInternal(
     (item) => prepareLightweightKeyword(item, localizationPrebatchMap)
   );
 
-  const entries = [...kwResults, ...lightweightResults].map((result) => {
+  const prepared = [...kwResults, ...lightweightResults].map((result) => {
     if (result.status === "rejected") {
       throw new Error("Snapshot preparation failed", { cause: result.reason });
     }
@@ -1436,8 +1437,8 @@ async function runSnapshotPipelineInternal(
     }
     return entry;
   }).sort((a, b) => a.keyword.rank - b.keyword.rank);
-  if (entries.length !== finalRanked.length) throw new Error("Snapshot preparation was incomplete");
-
+  if (prepared.length !== finalRanked.length) throw new Error("Snapshot preparation was incomplete");
+  const entries = withReviewedSpellings(prepared, protectedRanks);
   const keywordCount = kwResults.length;
   const incompleteDetails = entries.filter(({ keyword, sources }) =>
     detailedIds.has(keyword.keyword_id) &&

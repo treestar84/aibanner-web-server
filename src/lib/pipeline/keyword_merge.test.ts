@@ -5,6 +5,7 @@ import {
   canAbsorbByMeaning,
   deduplicateKeywords,
   matchKeywordsToItems,
+  normalizeKeywords,
   shouldMergeKeywordEntries,
   type KeywordCandidate,
 } from "./keywords";
@@ -91,4 +92,25 @@ test("이름이 나오지 않는 기사는 AI가 근거라고 적어도 붙이�
   assert.deepEqual(matched([]), [0]);
   assert.deepEqual(matched([2]), [0, 2]);
   assert.deepEqual(matched([3]), [0]);
+});
+
+test("잘못된 AI 출력 한 행이 정상 제품명과 뒤쪽 기사 근거를 버리게 하지 않는다", async t => {
+  const prior = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "offline-fixture";
+  t.after(() => {
+    if (prior === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prior;
+  });
+  const rows = [
+    { keyword: 17, aliases: [] }, null, "other", { keyword: ["ignored"], aliases: [] },
+    { keyword: "   ", aliases: [] }, { keyword: "Invalid\u0000value", aliases: [] },
+    { keyword: "Msty Studio Desktop", aliases: [false, "Msty\u0000", "  "], sources: [0, 1, 1, "2"] },
+  ];
+  const mocked = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ choices: [{ message: { role: "assistant", content: JSON.stringify(rows) } }] }));
+  const words = await normalizeKeywords([item("Msty Studio Desktop adds MCP tools for developers")]);
+  assert.equal(mocked.mock.callCount(), 1);
+  assert.deepEqual(words.map(row => row.keyword), ["Msty Studio Desktop"]);
+  assert.deepEqual([...words[0].candidates.matchedItems], [0]);
+  assert.deepEqual(words[0].aliases, []);
 });

@@ -322,7 +322,7 @@ Extract concise, search-friendly trending keywords. Each keyword should be somet
 4. Bad: "Claude가 우리 스타트업을 죽였다" (headline), "AI 기반 프로젝트 설계 에이전트" (verbose/generic)
 
 ## LANGUAGE RULES — CRITICAL
-- Product/model/API names, version numbers: ALWAYS original English.
+- Copy English product/model/API names and versions exactly from the cited titles. Do not autocorrect brand spelling.
   CORRECT: "gpt-realtime-1.5"  WRONG: "gpt-리얼타임-1.5"
   CORRECT: "Claude Code"       WRONG: "클로드 코드"
 - Korean ONLY for short action/context suffixes (1-2 words):
@@ -446,6 +446,12 @@ function mergeSourceItems(...keywords: readonly LLMKeyword[]): number[] {
   return [...new Set(keywords.flatMap((keyword) => keyword.sourceItems ?? []))];
 }
 
+// JSON syntax alone does not ensure a text label. Reject unusable values before
+// case folding and persistence (PostgreSQL text cannot contain a null byte).
+function validLabel(value: unknown): value is string {
+  return typeof value === "string" && !!value.trim() && !value.includes("\0") && value.isWellFormed();
+}
+
 async function extractKeywordsViaLLM(
   batches: TitleEntry[][]
 ): Promise<LLMKeyword[]> {
@@ -475,13 +481,12 @@ async function extractKeywordsViaLLM(
       const parsed = JSON.parse(jsonMatch[0]);
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
-          if (item.keyword && Array.isArray(item.aliases)) {
-            allKeywords.push({
-              keyword: item.keyword,
-              aliases: item.aliases.filter((alias: unknown) => typeof alias === "string"),
-              sourceItems: resolveSourceItems(item.sources, batch),
-            });
-          }
+          if (!validLabel(item?.keyword) || !Array.isArray(item.aliases)) continue;
+          allKeywords.push({
+            keyword: item.keyword.trim(),
+            aliases: item.aliases.filter(validLabel),
+            sourceItems: resolveSourceItems(item.sources, batch),
+          });
         }
       }
     } catch (err) {
