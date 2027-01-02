@@ -42,7 +42,7 @@ test("top endpoint computes is_admin_authored from device presence, without leak
 // 프레임워크 기본 예외로 새어 나갔다.
 test("the handler is wrapped in the repo's standard outer try/catch", () => {
   assert.match(routeSource, /export async function GET\(req: NextRequest\) \{\s*\n\s*try \{/);
-  assert.match(routeSource, /console\.error\("\[\/api\/v1\/posts\/top\]\[GET\]", err\)/);
+  assert.match(routeSource, /console\.error\("\[\/api\/v1\/posts\/top\]\[GET\]", apiFailureKind\(err\)\)/);
   assert.match(routeSource, /return NextResponse\.json\(\{ error: "Internal server error" \}, \{ status: 500 \}\);/);
 });
 

@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { boundedInteger } from "@/lib/api/bounded_integer";
 import { withCommunityEnglish } from "@/lib/community-english";
 import { NextRequest, NextResponse } from "next/server";
@@ -52,7 +53,7 @@ export async function GET(req: NextRequest) {
       headers: { "Cache-Control": "public, s-maxage=60" },
     });
   } catch (err) {
-    console.error("[/api/v1/posts/top][GET]", err);
+    console.error("[/api/v1/posts/top][GET]", apiFailureKind(err));
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

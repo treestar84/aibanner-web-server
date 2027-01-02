@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { NextRequest, NextResponse } from "next/server";
 import { getContentLikeCounts } from "@/lib/db/queries";
 import {
@@ -37,7 +38,7 @@ export async function GET(req: NextRequest) {
     const counts = await getContentLikeCounts(contentType, ids);
     return NextResponse.json({ counts });
   } catch (err) {
-    console.error("[/api/v1/content-likes/counts][GET]", err);
+    console.error("[/api/v1/content-likes/counts][GET]", apiFailureKind(err));
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

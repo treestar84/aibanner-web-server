@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { NextRequest, NextResponse } from "next/server";
 import { getLatestSnapshot, getLatestSnapshotWithKeywords } from "@/lib/db/queries";
 import { parsePipelineMode } from "@/lib/pipeline/mode";
@@ -47,7 +48,7 @@ export async function GET(req: NextRequest) {
       }
     );
   } catch (err) {
-    console.error("[/api/v1/meta]", err);
+    console.error("[/api/v1/meta]", apiFailureKind(err));
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

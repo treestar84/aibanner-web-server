@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { publicEditorPick } from "@/lib/editor-text";
 import { NextRequest, NextResponse } from "next/server";
 import { listExpertPicks, getExpertPickMaxUpdatedAt } from "@/lib/db/queries";
@@ -56,7 +57,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({ items, updatedAt }, { headers });
   } catch (err) {
-    console.error("[/api/v1/expert-picks][GET]", err);
+    console.error("[/api/v1/expert-picks][GET]", apiFailureKind(err));
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

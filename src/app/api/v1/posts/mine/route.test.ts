@@ -26,6 +26,6 @@ test("mine validates its cursor before querying and never exposes raw device ids
 });
 
 test("mine uses a generic 500 response", () => {
-  assert.match(routeSource, /console\.error\("\[\/api\/v1\/posts\/mine\]\[GET\]", err\)/);
+  assert.match(routeSource, /console\.error\("\[\/api\/v1\/posts\/mine\]\[GET\]", apiFailureKind\(err\)\)/);
   assert.match(routeSource, /\{ error: "Internal server error" \}, \{ status: 500 \}/);
 });

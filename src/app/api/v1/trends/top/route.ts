@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { editionSummary } from "@/lib/edition-copy";
 import { articleImage, isArticleLink } from "@/lib/article-link";
 import { NextRequest, NextResponse } from "next/server";
@@ -121,7 +122,7 @@ export async function GET(req: NextRequest) {
       }
     );
   } catch (err) {
-    console.error("[/api/v1/trends/top]", err);
+    console.error("[/api/v1/trends/top]", apiFailureKind(err));
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "@/lib/db/client";
 import { requirePostToken } from "@/lib/post-token-auth";
@@ -48,8 +49,7 @@ export async function GET(req: NextRequest) {
       ...availability,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Internal server error";
-    console.error("[/api/v1/device/me][GET]", err);
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error("[/api/v1/device/me][GET]", apiFailureKind(err));
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { NextResponse } from "next/server";
 import { getMinSupportedVersion, isValidSemver } from "@/lib/api/app_version";
 import { getAppConfigRows } from "@/lib/db/telemetry";
@@ -43,7 +44,7 @@ export async function GET() {
       rows = await getAppConfigRows();
     } catch (err) {
       // DB 장애 시에도 config는 기본값으로 응답해야 앱이 정상 동작한다.
-      console.error("[/api/v1/config] app_config 조회 실패 — 기본값 사용", err);
+      console.error("[/api/v1/config] app_config 조회 실패 — 기본값 사용", apiFailureKind(err));
     }
 
     const dbMinVersion =
@@ -67,7 +68,7 @@ export async function GET() {
       }
     );
   } catch (err) {
-    console.error("[/api/v1/config]", err);
+    console.error("[/api/v1/config]", apiFailureKind(err));
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

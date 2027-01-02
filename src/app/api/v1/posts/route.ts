@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { withCommunityEnglish } from "@/lib/community-english";
 import { uploadOwnershipEnforcementEnabled } from "@/lib/deferred-rollout";
 import { ownsUploadedImage } from "@/lib/image-upload";
@@ -126,9 +127,8 @@ export async function POST(req: NextRequest) {
     // 이후 닉네임 변경 시 옛 글에 stale한 닉네임이 남는다).
     return NextResponse.json({ ok: true, id: insertedId, nickname });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Internal server error";
-    console.error("[/api/v1/posts][POST]", err);
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error("[/api/v1/posts][POST]", apiFailureKind(err));
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }
 
@@ -249,9 +249,8 @@ export async function GET(req: NextRequest) {
           `;
     return NextResponse.json({ items: mapRows(rows) });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Internal server error";
-    console.error("[/api/v1/posts][GET]", err);
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error("[/api/v1/posts][GET]", apiFailureKind(err));
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }
 

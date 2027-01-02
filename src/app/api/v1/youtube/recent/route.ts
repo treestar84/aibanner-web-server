@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { NextRequest, NextResponse } from "next/server";
 import {
   getLatestSnapshot,
@@ -113,7 +114,7 @@ export async function GET(req: NextRequest) {
       },
     );
   } catch (err) {
-    console.error("[/api/v1/youtube/recent]", err);
+    console.error("[/api/v1/youtube/recent]", apiFailureKind(err));
     return NextResponse.json(
       { error: "Internal server error" },
       { status: 500 },

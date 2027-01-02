@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "@/lib/db/client";
 import { mapCommunityPost, parsePositivePostId } from "@/lib/community-post";
@@ -41,7 +42,7 @@ export async function GET(req: NextRequest) {
       items: rows.map((row) => ({ ...mapCommunityPost(row), is_mine: true })),
     });
   } catch (err) {
-    console.error("[/api/v1/posts/mine][GET]", err);
+    console.error("[/api/v1/posts/mine][GET]", apiFailureKind(err));
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

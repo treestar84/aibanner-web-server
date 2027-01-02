@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { editionSummary, editionTags } from "@/lib/edition-copy";
 import { NextRequest, NextResponse } from "next/server";
 import {
@@ -126,7 +127,7 @@ export async function GET(
       },
     );
   } catch (err) {
-    console.error("[/api/v1/keywords/:id]", err);
+    console.error("[/api/v1/keywords/:id]", apiFailureKind(err));
     return NextResponse.json(
       { error: "Internal server error" },
       { status: 500 },

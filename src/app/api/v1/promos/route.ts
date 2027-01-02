@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { hasEnglishPromo, publicPromos } from "@/lib/promo-language";
 import { NextRequest, NextResponse } from "next/server";
 import { listPromoContents, getPromoMaxUpdatedAt } from "@/lib/db/queries";
@@ -51,7 +52,7 @@ export async function GET(req: NextRequest) {
       { headers }
     );
   } catch (err) {
-    console.error("[/api/v1/promos][GET]", err);
+    console.error("[/api/v1/promos][GET]", apiFailureKind(err));
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

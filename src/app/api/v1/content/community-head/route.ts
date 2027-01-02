@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { contentBundlesEnabled } from "@/lib/deferred-rollout";
 import { NextRequest, NextResponse } from "next/server";
 import { readCommunitySection } from "@/lib/content/community";
@@ -21,7 +22,7 @@ export async function GET(req: NextRequest) {
       return new NextResponse(null, { status: 304, headers });
     return NextResponse.json({ schema: 1, ...section }, { headers });
   } catch (err) {
-    console.error("[content/community-head]", err);
+    console.error("[content/community-head]", apiFailureKind(err));
     return NextResponse.json(
       { error: "Content temporarily unavailable" },
       { status: 503 },

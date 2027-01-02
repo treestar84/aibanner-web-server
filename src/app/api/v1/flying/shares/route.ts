@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { NextRequest, NextResponse } from "next/server";
 import { requirePostToken } from "@/lib/post-token-auth";
 import {
@@ -29,8 +30,7 @@ export async function POST(req: NextRequest) {
     );
     return NextResponse.json({ counted, ...(await getFlyingTotals(auth.deviceId)) });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Internal server error";
-    console.error("[/api/v1/flying/shares][POST]", err);
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error("[/api/v1/flying/shares][POST]", apiFailureKind(err));
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

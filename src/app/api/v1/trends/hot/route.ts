@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { editionSummary } from "@/lib/edition-copy";
 import { articleImage, isArticleLink } from "@/lib/article-link";
 import { boundedInteger, keywordViewLifecycleDays } from "@/lib/api/bounded_integer";
@@ -102,7 +103,7 @@ export async function GET(req: NextRequest) {
       }
     );
   } catch (err) {
-    console.error("[/api/v1/trends/hot]", err);
+    console.error("[/api/v1/trends/hot]", apiFailureKind(err));
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

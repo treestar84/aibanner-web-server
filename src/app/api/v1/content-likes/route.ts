@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { NextRequest, NextResponse } from "next/server";
 import { getContentLikeCount, likeContent, unlikeContent } from "@/lib/db/queries";
 import {
@@ -49,7 +50,7 @@ export async function POST(req: NextRequest) {
       trackingEnabled: true,
     });
   } catch (err) {
-    console.error("[/api/v1/content-likes][POST]", err);
+    console.error("[/api/v1/content-likes][POST]", apiFailureKind(err));
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

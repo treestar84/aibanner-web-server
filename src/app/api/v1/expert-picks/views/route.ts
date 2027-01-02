@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { NextRequest, NextResponse } from "next/server";
 import { normalizeExpertPickIds, trackExpertPickViews } from "@/lib/expert-pick-view-tracking";
 
@@ -25,7 +26,7 @@ export async function POST(req: NextRequest) {
       trackingEnabled: result.trackingEnabled,
     });
   } catch (err) {
-    console.error("[/api/v1/expert-picks/views]", err);
+    console.error("[/api/v1/expert-picks/views]", apiFailureKind(err));
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

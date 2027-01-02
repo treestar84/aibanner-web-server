@@ -152,9 +152,9 @@ test("sort=likes/views paginate via offset, not the id cursor", () => {
 test("both handlers are wrapped in the repo's standard outer try/catch", () => {
   assert.match(routeSource, /export async function POST\(req: NextRequest\) \{\s*\n\s*try \{/);
   assert.match(routeSource, /export async function GET\(req: NextRequest\) \{\s*\n\s*try \{/);
-  assert.match(routeSource, /console\.error\("\[\/api\/v1\/posts\]\[POST\]", err\)/);
-  assert.match(routeSource, /console\.error\("\[\/api\/v1\/posts\]\[GET\]", err\)/);
-  const handlers = routeSource.match(/return NextResponse\.json\(\{ error: message \}, \{ status: 500 \}\);/g) ?? [];
+  assert.match(routeSource, /console\.error\("\[\/api\/v1\/posts\]\[POST\]", apiFailureKind\(err\)\)/);
+  assert.match(routeSource, /console\.error\("\[\/api\/v1\/posts\]\[GET\]", apiFailureKind\(err\)\)/);
+  const handlers = routeSource.match(/return NextResponse\.json\(\{ error: "Internal server error" \}, \{ status: 500 \}\);/g) ?? [];
   assert.equal(handlers.length, 2, "each handler needs its own 500 fallback");
 });
 

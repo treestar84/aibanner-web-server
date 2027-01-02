@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { parsePositivePostId } from "@/lib/community-post";
 import { publicEditorPick } from "@/lib/editor-text";
 import { NextRequest, NextResponse } from "next/server";
@@ -23,7 +24,7 @@ export async function GET(
     if (!pick) return NextResponse.json({ error: "Not found" }, { status: 404 });
     return NextResponse.json(pick);
   } catch (err) {
-    console.error("[/api/v1/expert-picks/[id]][GET]", err);
+    console.error("[/api/v1/expert-picks/[id]][GET]", apiFailureKind(err));
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

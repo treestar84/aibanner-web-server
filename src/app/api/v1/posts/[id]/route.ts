@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "@/lib/db/client";
 import { requirePostToken } from "@/lib/post-token-auth";
@@ -27,7 +28,7 @@ export async function GET(_req: NextRequest, { params }: RouteParams) {
 
     return NextResponse.json({ item: post.item });
   } catch (err) {
-    console.error("[/api/v1/posts/[id]][GET]", err);
+    console.error("[/api/v1/posts/[id]][GET]", apiFailureKind(err));
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }
@@ -55,8 +56,7 @@ export async function DELETE(req: NextRequest, { params }: RouteParams) {
     }
     return NextResponse.json({ ok: true });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Internal server error";
-    console.error("[/api/v1/posts/[id]][DELETE]", err);
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error("[/api/v1/posts/[id]][DELETE]", apiFailureKind(err));
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

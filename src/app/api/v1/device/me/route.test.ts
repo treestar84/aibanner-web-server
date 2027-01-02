@@ -43,6 +43,7 @@ test("top tier (tier 5) reports no next threshold and zero points needed", () =>
 
 test("the whole handler is wrapped in this repo's standard outer try/catch, converting rethrown errors to a 500 JSON response", () => {
   assert.match(routeSource, /export async function GET\(req: NextRequest\) \{\s*\n\s*try \{/);
-  assert.match(routeSource, /\} catch \(err\) \{\s*\n\s*const message = err instanceof Error \? err\.message : "Internal server error";/);
-  assert.match(routeSource, /return NextResponse\.json\(\{ error: message \}, \{ status: 500 \}\);/);
+  assert.match(routeSource, /\} catch \(err\) \{\s*console\.error\("[^"]+", apiFailureKind\(err\)\);/);
+  assert.doesNotMatch(routeSource, /err\.message/);
+  assert.match(routeSource, /return NextResponse\.json\(\{ error: "Internal server error" \}, \{ status: 500 \}\);/);
 });
