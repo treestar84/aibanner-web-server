@@ -22,6 +22,9 @@ assert.equal(realtime.properties.lang.default, 'ko');
 assert.equal(realtime.properties.limit.minimum, 1);
 assert.equal(realtime.properties.limit.maximum, 20);
 assert.equal(realtime.properties.limit.default, 10);
+const topics = tools.find(tool => tool.name === 'get_hot_topics').inputSchema;
+assert.deepEqual(topics.properties.lang.enum, ['ko', 'en']);
+assert.equal(topics.properties.lang.default, 'ko');
 const keyword = tools.find(tool => tool.name === 'get_keyword_detail').inputSchema;
 assert.equal(keyword.properties.keyword.maxLength, 80);
 // These must fail schema validation before any tool callback can access the DB.
@@ -31,6 +34,7 @@ for (const [name, args] of [
   ['get_realtime_trends', { limit: 1.5 }],
   ['get_keyword_detail', { keyword: 'x'.repeat(81) }],
   ['search_trends', { query: '' }],
+  ['get_hot_topics', { lang: 'fr' }],
 ]) {
   const invalid = parseRpc(await (await POST(request({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name, arguments: args } }))).text());
   assert.ok(invalid.error?.code === -32602 || invalid.result?.isError === true);

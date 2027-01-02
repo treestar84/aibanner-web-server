@@ -22,6 +22,8 @@ import {
 import { classifySourceCategory } from "@/lib/pipeline/source_category";
 import { truncate, type McpLang } from "@/lib/mcp/policy";
 import { getCached } from "@/lib/mcp/cache";
+import { briefingForTool } from "@/lib/mcp/briefing";
+import { editionSummary, editionTags } from "@/lib/edition-copy";
 import { currentPodcast, podcastForTool } from "@/lib/mcp/podcast";
 
 const SUMMARY_MAX_LENGTH = 200;
@@ -37,11 +39,7 @@ function localizedKeyword(keyword: Keyword, lang: McpLang): string {
 }
 
 function localizedSummary(keyword: Keyword, lang: McpLang): string {
-  const raw =
-    lang === "en"
-      ? keyword.summary_short_en || keyword.summary_short
-      : keyword.summary_short;
-  return truncate(raw, SUMMARY_MAX_LENGTH);
+  return truncate(editionSummary(keyword, lang === "en"), SUMMARY_MAX_LENGTH);
 }
 
 function localizedTopSourceTitle(keyword: Keyword, lang: McpLang): string | null {
@@ -145,11 +143,8 @@ export async function getBurningKeywords(input: BurningKeywordsInput) {
 
       return {
         items: visibleKeywords.map((kw) => {
-          const summaryRaw =
-            input.lang === "en"
-              ? kw.summary_short_en || kw.summary_short
-              : kw.summary_short;
-          const hasSummary = Boolean(summaryRaw && summaryRaw.trim().length > 0);
+          const summaryRaw = editionSummary(kw, input.lang === "en");
+          const hasSummary = Boolean(summaryRaw?.trim());
           return {
             keyword: localizedKeyword(kw, input.lang),
             view_count: kw.view_count,
@@ -176,16 +171,6 @@ function sourcesToDetailList(sources: Source[], lang: McpLang) {
     url: s.url,
     domain: s.domain,
   }));
-}
-
-function parseBullets(raw: string | null | undefined): string[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
 }
 
 const KEYWORD_DETAIL_TTL_MS = 300_000;
@@ -223,10 +208,7 @@ export async function getKeywordDetail(input: KeywordDetailInput) {
       }
 
       const sources = await getSourcesByKeyword(matched.snapshot_id, matched.keyword_id);
-      const bullets =
-        input.lang === "en"
-          ? parseBullets(matched.bullets_en || matched.bullets_ko)
-          : parseBullets(matched.bullets_ko);
+      const bullets = editionTags(matched, input.lang === "en");
 
       return {
         found: true,
@@ -279,53 +261,23 @@ export async function searchTrends(input: SearchTrendsInput) {
 
 // ─── 4.5 get_hot_topics ───────────────────────────────────────────────────────
 
-interface HotTopicsSource {
-  name: string;
-  url: string;
-}
-
-interface HotTopicsTopic {
-  rank: number;
-  title: string;
-  brief: string;
-  type: string;
-  sources: HotTopicsSource[];
-}
-
-interface HotTopicsPayload {
-  generated_at: string;
-  topics: HotTopicsTopic[];
-}
-
 export interface HotTopicsInput {
   limit: number;
+  lang?: McpLang;
 }
 
 const HOT_TOPICS_TTL_MS = 600_000;
 
-export async function getHotTopics(input: HotTopicsInput) {
-  return getCached(`hot:${input.limit}`, HOT_TOPICS_TTL_MS, async () => {
-    const res = await fetch(`${CONTENT_BASE_URL}/api/hot-topics.json`, {
+export async function getHotTopics({ limit, lang = "ko" }: HotTopicsInput) {
+  const issue = await getCached(`hot:${lang}`, HOT_TOPICS_TTL_MS, async () => {
+    const file = lang === "en" ? "edition.en.json" : "hot-topics.json";
+    const res = await fetch(`${CONTENT_BASE_URL}/api/${file}`, {
       next: { revalidate: CONTENT_FETCH_REVALIDATE_SECONDS },
     });
     if (!res.ok) return null;
-
-    const payload = (await res.json()) as HotTopicsPayload;
-    if (!payload || !Array.isArray(payload.topics)) return null;
-
-    return {
-      date: payload.generated_at,
-      topics: payload.topics.slice(0, input.limit).map((topic) => ({
-        rank: topic.rank,
-        title: topic.title,
-        brief: topic.brief,
-        type: topic.type,
-        sources: Array.isArray(topic.sources)
-          ? topic.sources.map((s) => ({ name: s.name, url: s.url }))
-          : [],
-      })),
-    };
+    return briefingForTool(await res.json(), lang);
   });
+  return issue && { ...issue, topics: issue.topics.slice(0, limit) };
 }
 
 // ─── 4.6 get_daily_podcast ────────────────────────────────────────────────────

@@ -152,6 +152,7 @@ const SEARCH_TRENDS_FIXTURE: SearchTrendsData = {
 const SEARCH_TRENDS_EMPTY_FIXTURE: SearchTrendsData = { items: [] };
 
 const HOT_TOPICS_FIXTURE: HotTopicsData = {
+  delayed: false,
   date: "2026-07-04T00:00:00.000Z",
   topics: [
     {
@@ -238,6 +239,7 @@ test("formatHotTopics never leaks snippet/image fields and includes attribution 
   assertNoLeakedFields(markdown);
   assert.ok(markdown.includes("](http"));
   assert.ok(markdown.includes("AI 에이전트 표준 경쟁 심화"));
+  assert.match(markdown, /^## 최신 AI 핫토픽/);
 });
 
 test("formatDailyPodcast never leaks snippet/image fields and includes a playable audio link", () => {

@@ -178,23 +178,34 @@ export function formatSearchTrends(data: SearchTrendsData, lang: McpLang): strin
   return [header, "", ...lines].join("\n");
 }
 
-// ─── get_hot_topics (한국어 콘텐츠 고정) ───────────────────────────────────
+// ─── get_hot_topics ──────────────────────────────────────────────────────
 
-export function formatHotTopics(data: HotTopicsData): string {
-  const header = `## 오늘의 AI 핫토픽 (${formatKstDateOnly(data.date)})`;
+export function formatHotTopics(data: HotTopicsData, lang: McpLang = "ko"): string {
+  const date = formatKstDateOnly(data.date);
+  const en = lang === "en";
+  const header = en ? `## AI Hot Topics (${date} KST)` : `## 최신 AI 핫토픽 (${date})`;
+  const notice = en && data.delayed
+    ? ["The latest English update is unavailable. This is the last verified edition."]
+    : [];
 
   if (data.topics.length === 0) {
-    return `${header}\n\n오늘의 핫토픽이 아직 준비되지 않았어요.`;
+    return [header, en ? "No briefing available." : "아직 준비된 핫토픽이 없어요."].join("\n\n");
   }
 
   const sections = data.topics.map((topic) => {
-    const sourceLinks = topic.sources.map((s) => `[${s.name}](${s.url})`).join(", ");
+    const sourceLinks = topic.sources.map((s) => {
+      // Match the app and English feed display while retaining publisher attribution.
+      const label = en && s.name.trim() === "GeekNews (전체)" ? "GeekNews" : s.name;
+      const name = label.replace(/([\\[\]])/g, "\\$1");
+      const url = s.url.replaceAll("(", "%28").replaceAll(")", "%29");
+      return `[${name}](${url})`;
+    }).join(", ");
     const lines = [`### ${topic.rank}. ${topic.title}`, topic.brief];
-    if (sourceLinks) lines.push(`출처: ${sourceLinks}`);
+    if (sourceLinks) lines.push(`${en ? "Sources" : "출처"}: ${sourceLinks}`);
     return lines.join("\n");
   });
 
-  return [header, "", ...sections].join("\n\n");
+  return [header, ...notice, ...sections].join("\n\n");
 }
 
 // ─── get_daily_podcast (한국어 콘텐츠 고정) ────────────────────────────────

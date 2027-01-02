@@ -1,3 +1,4 @@
+import { apiFailureKind } from "@/lib/api-failure";
 import { readLimitedBody } from "@/lib/safe-fetch";
 // Vibenow MCP 서버 (docs/mcp-server-design.md) — 도구 등록만 하는 얇은 라우트.
 // 실제 구현은 src/lib/mcp/tools.ts, 응답 정책은 src/lib/mcp/policy.ts.
@@ -35,6 +36,12 @@ export const maxDuration = 60;
 
 const langSchema = z.enum(["ko", "en"]).default("ko");
 
+function failure(lang: "ko" | "en") {
+  return toolError(lang === "en"
+    ? "This information is currently unavailable. Please try again later."
+    : GENERIC_ERROR_MESSAGE);
+}
+
 const handler = createMcpHandler(
   (server) => {
     server.registerTool(
@@ -57,11 +64,11 @@ const handler = createMcpHandler(
       async ({ lang, limit }) => {
         try {
           const data = await getRealtimeTrends({ lang, limit });
-          if (!data) return toolError(GENERIC_ERROR_MESSAGE);
+          if (!data) return failure(lang);
           return toolText(formatRealtimeTrends(data, lang), lang);
         } catch (err) {
-          console.error("[mcp] get_realtime_trends", err);
-          return toolError(GENERIC_ERROR_MESSAGE);
+          console.error("[mcp] get_realtime_trends", apiFailureKind(err));
+          return failure(lang);
         }
       }
     );
@@ -86,11 +93,11 @@ const handler = createMcpHandler(
       async ({ lang, limit }) => {
         try {
           const data = await getBurningKeywords({ lang, limit });
-          if (!data) return toolError(GENERIC_ERROR_MESSAGE);
+          if (!data) return failure(lang);
           return toolText(formatBurningKeywords(data, lang), lang);
         } catch (err) {
-          console.error("[mcp] get_burning_keywords", err);
-          return toolError(GENERIC_ERROR_MESSAGE);
+          console.error("[mcp] get_burning_keywords", apiFailureKind(err));
+          return failure(lang);
         }
       }
     );
@@ -117,8 +124,8 @@ const handler = createMcpHandler(
           const data = await getKeywordDetail({ keyword, lang });
           return toolText(formatKeywordDetail(data, lang), lang);
         } catch (err) {
-          console.error("[mcp] get_keyword_detail", err);
-          return toolError(GENERIC_ERROR_MESSAGE);
+          console.error("[mcp] get_keyword_detail", apiFailureKind(err));
+          return failure(lang);
         }
       }
     );
@@ -146,8 +153,8 @@ const handler = createMcpHandler(
           const data = await searchTrends({ query, lang, limit });
           return toolText(formatSearchTrends(data, lang), lang);
         } catch (err) {
-          console.error("[mcp] search_trends", err);
-          return toolError(GENERIC_ERROR_MESSAGE);
+          console.error("[mcp] search_trends", apiFailureKind(err));
+          return failure(lang);
         }
       }
     );
@@ -155,27 +162,28 @@ const handler = createMcpHandler(
     server.registerTool(
       "get_hot_topics",
       {
-        title: "오늘의 AI 핫토픽",
+        title: "최신 AI 핫토픽",
         description: DESC_GET_HOT_TOPICS,
         inputSchema: {
+          lang: langSchema,
           limit: z.number().int().min(1).max(20).default(10),
         },
         annotations: {
-          title: "오늘의 AI 핫토픽",
+          title: "최신 AI 핫토픽",
           readOnlyHint: true,
           destructiveHint: false,
           idempotentHint: true,
           openWorldHint: false,
         },
       },
-      async ({ limit }) => {
+      async ({ limit, lang }) => {
         try {
-          const data = await getHotTopics({ limit });
-          if (!data) return toolError(GENERIC_ERROR_MESSAGE);
-          return toolText(formatHotTopics(data), "ko");
+          const data = await getHotTopics({ limit, lang });
+          if (!data) return failure(lang);
+          return toolText(formatHotTopics(data, lang), lang);
         } catch (err) {
-          console.error("[mcp] get_hot_topics", err);
-          return toolError(GENERIC_ERROR_MESSAGE);
+          console.error("[mcp] get_hot_topics", apiFailureKind(err));
+          return failure(lang);
         }
       }
     );
@@ -204,7 +212,7 @@ const handler = createMcpHandler(
           }
           return toolText(formatDailyPodcast(data), "ko");
         } catch (err) {
-          console.error("[mcp] get_daily_podcast", err);
+          console.error("[mcp] get_daily_podcast", apiFailureKind(err));
           return toolError(GENERIC_ERROR_MESSAGE);
         }
       }
