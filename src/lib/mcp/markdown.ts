@@ -204,7 +204,7 @@ export function formatDailyPodcast(data: DailyPodcastData): string {
   const seconds = data.duration_seconds % 60;
 
   const lines = [
-    `## 🎙 오늘의 AI 뉴스 팟캐스트 (${formatKstDateOnly(data.date)})`,
+    `## 🎙 주간 AI 뉴스 팟캐스트 (${formatKstDateOnly(data.date)})`,
     `**${data.title}**`,
     "",
     data.description,

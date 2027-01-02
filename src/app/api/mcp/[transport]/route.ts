@@ -183,11 +183,11 @@ const handler = createMcpHandler(
     server.registerTool(
       "get_daily_podcast",
       {
-        title: "오늘의 AI 뉴스 팟캐스트",
+        title: "주간 AI 뉴스 팟캐스트",
         description: DESC_GET_DAILY_PODCAST,
         inputSchema: {},
         annotations: {
-          title: "오늘의 AI 뉴스 팟캐스트",
+          title: "주간 AI 뉴스 팟캐스트",
           readOnlyHint: true,
           destructiveHint: false,
           idempotentHint: true,
@@ -199,7 +199,7 @@ const handler = createMcpHandler(
           const data = await getDailyPodcast();
           if (!data) {
             return toolError(
-              "오늘의 팟캐스트를 아직 준비하지 못했어요. 잠시 후 다시 시도해주세요."
+              "최신 주간 팟캐스트를 불러올 수 없어요. 잠시 후 다시 시도해주세요."
             );
           }
           return toolText(formatDailyPodcast(data), "ko");

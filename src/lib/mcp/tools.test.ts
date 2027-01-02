@@ -245,6 +245,8 @@ test("formatDailyPodcast never leaks snippet/image fields and includes a playabl
   assertNoLeakedFields(markdown);
   assert.ok(markdown.includes("](https://example.com/podcast/latest.mp3)"));
   assert.ok(markdown.includes("12분 5초"));
+  assert.match(markdown, /^## 🎙 주간 AI 뉴스 팟캐스트/);
+  assert.match(DESC_GET_DAILY_PODCAST, /weekly Korean/);
 });
 
 test("toolText output for a formatted tool result stays free of snippet/image fields and carries the footer", () => {

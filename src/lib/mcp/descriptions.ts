@@ -18,4 +18,4 @@ export const DESC_GET_HOT_TOPICS =
   'Retrieves today\'s AI hot topic briefings from Vibenow(바이브나우). Each topic is synthesized from multiple independent sources with attribution links. Use for requests like "Summarize today\'s AI news" or "오늘 AI 핫토픽 정리해줘".';
 
 export const DESC_GET_DAILY_PODCAST =
-  'Retrieves today\'s auto-generated Korean AI news podcast from Vibenow(바이브나우) — a two-host talk show audio program covering the day\'s AI topics. Returns the episode title, description, duration, and a streamable audio URL. Present the audio URL to the user as a playable link. Use for "Play today\'s AI news podcast" or "오늘 AI 뉴스 팟캐스트 들려줘".';
+  'Retrieves the latest weekly Korean AI news podcast from Vibenow(바이브나우). Include the actual episode date and present the audio URL as a playable link. The two-host show uses AI-generated audio. Use for "Play the latest AI news podcast" or "주간 AI 뉴스 팟캐스트 들려줘".';

@@ -22,6 +22,7 @@ import {
 import { classifySourceCategory } from "@/lib/pipeline/source_category";
 import { truncate, type McpLang } from "@/lib/mcp/policy";
 import { getCached } from "@/lib/mcp/cache";
+import { currentPodcast, podcastForTool } from "@/lib/mcp/podcast";
 
 const SUMMARY_MAX_LENGTH = 200;
 const KEYWORD_DETAIL_SOURCE_LIMIT = 10;
@@ -329,54 +330,16 @@ export async function getHotTopics(input: HotTopicsInput) {
 
 // ─── 4.6 get_daily_podcast ────────────────────────────────────────────────────
 
-interface PodcastHost {
-  id: string;
-}
-
-interface PodcastPayload {
-  status: string;
-  date: string;
-  title: string;
-  description: string;
-  audio_url: string;
-  duration_seconds: number;
-  source_count: number;
-  hosts?: PodcastHost[];
-}
-
-const PODCAST_NOTE =
-  "본 팟캐스트는 복수 출처 뉴스를 AI가 종합해 생성한 오디오입니다";
-
 const DAILY_PODCAST_TTL_MS = 600_000;
 
 export async function getDailyPodcast() {
-  return getCached("podcast", DAILY_PODCAST_TTL_MS, async () => {
+  const item = await getCached("podcast", DAILY_PODCAST_TTL_MS, async () => {
     const res = await fetch(`${CONTENT_BASE_URL}/podcasts/latest.json`, {
       next: { revalidate: CONTENT_FETCH_REVALIDATE_SECONDS },
     });
     if (!res.ok) return null;
-
-    const payload = (await res.json()) as PodcastPayload;
-    const isValid =
-      payload &&
-      payload.status === "ready" &&
-      typeof payload.source_count === "number" &&
-      payload.source_count >= 7 &&
-      payload.source_count <= 20 &&
-      typeof payload.audio_url === "string" &&
-      payload.audio_url.startsWith("https://");
-    if (!isValid) return null;
-
-    return {
-      date: payload.date,
-      title: payload.title,
-      description: payload.description,
-      audio_url: payload.audio_url,
-      duration_seconds: payload.duration_seconds,
-      hosts: Array.isArray(payload.hosts)
-        ? payload.hosts.map((h) => ({ name: h.id }))
-        : [],
-      note: PODCAST_NOTE,
-    };
+    return podcastForTool(await res.json());
   });
+  // Do not let a warm instance serve an expired episode during its ten-minute TTL.
+  return currentPodcast(item);
 }
