@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { sql } from "@/lib/db/client";
 import { requireAdminRequest } from "@/lib/admin-auth";
+import { limitedJson } from "@/lib/api/limited-json";
+import { parsePositivePostId } from "@/lib/community-post";
+import { resolveReports } from "@/lib/db/community-review";
 import { awardPoints } from "@/lib/points-ledger";
 
 export const runtime = "nodejs";
@@ -14,54 +16,35 @@ export async function POST(req: NextRequest, { params }: RouteParams) {
   try {
     const authError = await requireAdminRequest(req);
     if (authError) return authError;
-
-    const { id: idParam } = await params;
-    const postId = Number.parseInt(idParam, 10);
-    if (!Number.isFinite(postId)) {
-      return NextResponse.json({ error: "Invalid id" }, { status: 400 });
+    const postId = parsePositivePostId((await params).id);
+    if (postId === null) return NextResponse.json({ error: "Invalid id" }, { status: 400 });
+    const raw = await limitedJson(req, 2048).catch(() => null);
+    const { action, revision, version, status } = (raw ?? {}) as Record<string, unknown>;
+    if (action !== "remove" && action !== "restore" && action !== "dismiss" && action !== "ban") {
+      return NextResponse.json({ error: "Invalid action" }, { status: 400 });
     }
-
-    const body = await req.json().catch(() => null);
-    const action = body?.action;
-    if (action !== "remove" && action !== "restore") {
-      return NextResponse.json({ error: "action must be 'remove' or 'restore'" }, { status: 400 });
+    if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0 ||
+        typeof version !== "number" || !Number.isInteger(version) || version < 1 || version > 2147483647 ||
+        typeof status !== "string" || status.length > 32) {
+      return NextResponse.json({ error: "목록을 새로고침해 주세요." }, { status: 400 });
     }
-
-    const postRows = await sql`SELECT id, status FROM expert_picks WHERE id = ${postId}`;
-    if (postRows.length === 0) {
-      return NextResponse.json({ error: "Post not found" }, { status: 404 });
+    const result = await resolveReports(postId, action, revision, version, status);
+    if (result.status !== 200) {
+      return NextResponse.json({ error: "검토 대상이 변경되었습니다. 목록을 새로고침해 주세요." }, { status: result.status });
     }
-    const fromStatus = postRows[0].status as string;
-
-    if (action === "remove") {
-      await sql`UPDATE expert_picks SET status = 'removed_by_admin' WHERE id = ${postId}`;
-      await sql`
-        INSERT INTO moderation_log (post_id, from_status, to_status, reason, actor)
-        VALUES (${postId}, ${fromStatus}, 'removed_by_admin', 'admin_review', 'admin')
-      `;
-
-      // 신고가 정확했음이 확인됐으므로, 이 글을 counts_toward_threshold=true로 신고한
-      // 모든 기기에 accurate_report 포인트를 지급한다. awardPoints 자체의 일일 카운트 상한
-      // (2회/일)이 대량 신고를 통한 포인트 파밍을 막아주므로 여기서 별도 방어는 불필요하다.
-      const reporterRows = await sql`
-        SELECT reporter_device_id FROM post_reports
-        WHERE post_id = ${postId} AND counts_toward_threshold = true
-      `;
-      for (const row of reporterRows) {
-        await awardPoints(row.reporter_device_id as string, "accurate_report");
+    // 판정은 이미 확정됐다. 포인트 오류로 조치 자체를 재시도하지 않는다.
+    let awardFailures = 0;
+    for (const reporter of result.reporters) {
+      try {
+        await awardPoints(reporter, "accurate_report");
+      } catch {
+        awardFailures++;
       }
-    } else {
-      await sql`UPDATE expert_picks SET status = 'visible' WHERE id = ${postId}`;
-      await sql`
-        INSERT INTO moderation_log (post_id, from_status, to_status, reason, actor)
-        VALUES (${postId}, ${fromStatus}, 'visible', 'admin_review', 'admin')
-      `;
     }
-
-    return NextResponse.json({ ok: true });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : "Internal server error";
-    console.error("[/api/admin/posts/[id]/resolve][POST]", err);
-    return NextResponse.json({ error: message }, { status: 500 });
+    if (awardFailures) console.warn("[community] Failed reporter awards", { postId, awardFailures });
+    return NextResponse.json({ ok: true, awardFailures });
+  } catch {
+    console.error("[community] Unable to resolve reports");
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

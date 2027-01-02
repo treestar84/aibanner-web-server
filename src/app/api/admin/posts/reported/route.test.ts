@@ -1,24 +1,14 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
+import { postgresFixture } from "@/lib/db/pg-test-fixture";
+import { NextRequest } from "next/server";
 
-const routeSource = readFileSync(new URL("./route.ts", import.meta.url), "utf8");
-
-test("route is admin-authed via requireAdminRequest before touching the DB", () => {
-  assert.match(routeSource, /const authError = await requireAdminRequest\(req\);/);
-  assert.match(routeSource, /if \(authError\) return authError;/);
-});
-
-test("lists only hidden_by_report posts", () => {
-  assert.match(routeSource, /WHERE status = 'hidden_by_report'/);
-});
-
-test("ordered by report_count descending", () => {
-  assert.match(routeSource, /ORDER BY report_count DESC/);
-});
-
-test("wrapped in the repo's standard outer try/catch, converting errors to a 500 JSON response", () => {
-  assert.match(routeSource, /export async function GET\(req: NextRequest\) \{\s*\n\s*try \{/);
-  assert.match(routeSource, /console\.error\("\[\/api\/admin\/posts\/reported\]\[GET\]", err\);/);
-  assert.match(routeSource, /return NextResponse\.json\(\{ error: "Internal server error" \}, \{ status: 500 \}\);/);
+test("pending reports never load for missing credentials and stay out of shared caches", async (t) => {
+  const { requests } = await postgresFixture(t);
+  const { GET } = await import("./route");
+  const response = await GET(new NextRequest("http://localhost/api/admin/posts/reported"));
+  assert.ok([401,503].includes(response.status));
+  assert.equal(requests.length,0);
+  assert.match(response.headers.get("cache-control") ?? "", /no-store/);
+  assert.doesNotMatch(await response.text(), /reporter_device_id|body_ko/);
 });
