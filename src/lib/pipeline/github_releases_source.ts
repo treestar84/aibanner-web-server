@@ -17,8 +17,8 @@ const TRACKED_REPOS: string[] = [
   "anthropics/claude-code",
   "vercel/ai",
   "openai/openai-python",
-  "google/generative-ai-python",
-  "All-Hands-AI/OpenHands",
+  "google-gemini/deprecated-generative-ai-python", // 보관된 기존 SDK. 새 SDK는 추적하지 않는다.
+  "OpenHands/OpenHands",
   "continuedev/continue",
   "Aider-AI/aider", // audit-A#L218 (CLI 기반 페어 코딩)
   "BerriAI/litellm", // audit-A#L219 (LLM 라우터)
@@ -26,9 +26,12 @@ const TRACKED_REPOS: string[] = [
 ];
 
 export function isTrackedRelease(url: URL) {
-  return url.hostname === "github.com" && TRACKED_REPOS.some(repo =>
-    url.pathname.toLowerCase().startsWith("/" + repo.toLowerCase() + "/releases/tag/"),
-  );
+  if (url.origin !== "https://github.com" || url.username || url.password) return false;
+  const path = url.pathname.toLowerCase();
+  return TRACKED_REPOS.some(repo => {
+    const prefix = "/" + repo.toLowerCase() + "/releases/tag/";
+    return path.startsWith(prefix) && path.length > prefix.length && path[prefix.length] !== "/";
+  });
 }
 
 // ─── Types ───────────────────────────────────────────────────────────────────
