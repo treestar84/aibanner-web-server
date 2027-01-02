@@ -85,3 +85,52 @@ test("제목으로 채워 둔 요약은 바로 다시 쓴다", () => {
   assert.equal(needsRefresh(placeholder, NOW), true);
   assert.equal(needsRefresh({ ...placeholder, articles: [] }, NOW), false);
 });
+
+const reviewedCases = [
+  {
+    keyword: "Claude Opus 5.5", url: "https://pathguided.com/reports/workhorses",
+    ko: "Pathguided는 2027년 1월 1일, Pi 코딩 에이전트에 검사를 추가했습니다.",
+    en: "On January 1, 2027, Pathguided reported tests of the Pi agent.",
+    nextKo: "PathGuided 연구팀은 동료 심사 전 보고서에서 Pi 코딩 에이전트에 검사를 추가했습니다.",
+    nextEn: "In a preprint, PathGuided reported tests of the Pi agent.",
+  },
+  {
+    keyword: "Coral", url: "https://syfi.cs.washington.edu/blog/2026-12-30-coral/",
+    ko: "2027년 1월 1일 공개된 Coral은 검증 도구입니다.",
+    en: "Introduced on January 1, 2027, Coral is a framework for verification.",
+    nextKo: "Coral은 검증 도구입니다.", nextEn: "Coral is a framework for verification.",
+  },
+  {
+    keyword: "SLMCoach", url: "https://arxiv.org/abs/2612.49216",
+    ko: "1월 1일 공개된 연구에서 제안한 SLMCoach는 재사용을 돕습니다.",
+    en: "A study released on January 1 introduces SLMCoach, a caching technique.",
+    nextKo: "연구진이 제안한 SLMCoach는 재사용을 돕습니다.", nextEn: "A study introduces SLMCoach, a caching technique.",
+  },
+];
+
+test("다음 회차용 사본만 검토한 문장으로 시작하며 발행 이력, 출처와 원래 작성 시각을 유지한다", () => {
+  for (const c of reviewedCases) {
+    const source = Object.freeze({ ...row(c.keyword, c.ko, 28), top_source_url: c.url, summary_short_en: c.en });
+    const [fresh] = indexReusableTopics([source], NOW).values();
+    const next = { ...source, summary_short: c.nextKo, summary_short_en: c.nextEn };
+    assert.deepEqual(fresh.keyword, next);
+    assert.equal(source.summary_short, c.ko);
+    assert.equal(source.summary_short_en, c.en);
+    const saved = { ...next, snapshot_id: "another", created_at: hoursAgo(1).toISOString() };
+    const [again] = indexReusableTopics([source, saved], NOW).values();
+    assert.deepEqual(again.keyword, saved);
+    assert.deepEqual(again.writtenAt, hoursAgo(28));
+  }
+});
+
+test("다른 출처, 한 언어만 일치하는 글, 기한이 지난 글은 재사용 보정을 받지 않는다", () => {
+  for (const { keyword, url, ko, en } of reviewedCases) {
+    const base = { ...row(keyword, ko, 5), top_source_url: url, summary_short_en: en };
+    for (const edit of [{ top_source_url: url + "other" }, { summary_short: "다른 글" }, { summary_short_en: "Different" }]) {
+      const copy = { ...base, ...edit };
+      const [kept] = indexReusableTopics([copy], NOW).values();
+      assert.deepEqual(kept.keyword, copy);
+    }
+    assert.equal(indexReusableTopics([{ ...base, created_at: hoursAgo(8*24).toISOString() }], NOW).size, 0);
+  }
+});

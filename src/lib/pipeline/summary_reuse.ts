@@ -1,5 +1,6 @@
 import type { Keyword } from "@/lib/db/queries";
 import { parseTopicIdentity } from "./topic_identity";
+import { reviewedCopyForReuse } from "./reuse_corrections";
 
 const HOUR_MS = 60 * 60 * 1000;
 /** 이보다 오래전에 마지막으로 나온 소식은 새로 조사한다. */
@@ -25,7 +26,8 @@ export function indexReusableTopics(
   const topics = new Map<string, ReusableTopic>();
   const newestFirst = rows
     .filter((row) => row.summary_short.trim() !== "")
-    .map((row) => ({ row, savedAt: new Date(row.created_at) }))
+    // 보정 전후 사본을 같은 글로 비교해 실제 작성 시각과 갱신 예산을 보존한다.
+    .map((row) => ({ row: reviewedCopyForReuse(row), savedAt: new Date(row.created_at) }))
     .sort((a, b) => b.savedAt.getTime() - a.savedAt.getTime());
 
   for (const { row, savedAt } of newestFirst) {
