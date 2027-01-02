@@ -83,6 +83,19 @@ export function parseErrorItems(value: unknown): ClientErrorItem[] {
   return items;
 }
 
+// 구버전의 요청도 저장 경계에서 축소한다. 서버가 사용자 입력, URL,
+// 헤더, 기기 경로를 예외 메시지나 스택 표본으로 남기지 않도록 한다.
+export function diagnosticSample(item: ClientErrorItem): ClientErrorItem {
+  const kind = item.message.split(":", 1)[0];
+  const message = /^(?:[a-zA-Z_][a-zA-Z0-9_]{0,69}(?:Error|Exception)|Error|Exception|String|Unknown)$/.test(kind)
+    ? kind : "Unknown";
+  const stack = item.stack.split(/\r?\n/, 60).flatMap((line) => {
+    const match = /(?:^|\()(package:(?:ai_trend_news|flutter|dio)\/[a-zA-Z0-9_/-]{1,190}\.dart:\d{1,7}(?::\d{1,7})?)(?:\)$|$)/.exec(line.trim());
+    return match ? [match[1]] : [];
+  }).slice(0, 12).join("\n");
+  return { ...item, message, stack };
+}
+
 export interface AnalyticsEventItem {
   name: string;
   count: number;

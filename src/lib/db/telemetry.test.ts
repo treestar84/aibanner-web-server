@@ -71,5 +71,15 @@ test("오류·이벤트 전송 실패는 부분 집계와 방문자 수를 남�
     assert.deepEqual(await totals(), { errors: 33, events: 57, visitors: 1 });
     const legacy = await post(errors, { requireFullAck: false, errors: reports });
     assert.deepEqual(await legacy.json(), { ok: true, accepted: 20 });
+    const diagnostic = await post(errors, { requireFullAck: false, errors: [
+      { fingerprint: "old-test", message: "FormatException: secret",
+        stack: "#0 fetch (package:ai_trend_news/app/main.dart:8:1)\nfile:/user/private\nhttps://example.org?q=secret" },
+      { fingerprint: "old-invalid", message: "secret", stack: "token=secret" },
+    ] });
+    assert.deepEqual(await diagnostic.json(), { ok: true, accepted: 2 });
+    assert.deepEqual((await db.query("SELECT message, sample_stack FROM client_error_groups WHERE fingerprint LIKE 'old-%' ORDER BY fingerprint")).rows, [
+      { message: "Unknown", sample_stack: "" },
+      { message: "FormatException", sample_stack: "package:ai_trend_news/app/main.dart:8:1" },
+    ]);
   }
 });

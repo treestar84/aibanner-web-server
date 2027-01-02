@@ -1,4 +1,5 @@
 import { sql } from "@/lib/db/client";
+import { diagnosticSample } from "@/lib/api/client_reports";
 import type {
   ClientMeta,
   ClientErrorItem,
@@ -95,9 +96,10 @@ export async function setAppConfigValue(
 
 export async function recordClientErrors(
   meta: ClientMeta,
-  items: ClientErrorItem[],
+  incoming: ClientErrorItem[],
 ): Promise<number> {
-  if (!items.length) return 0;
+  if (!incoming.length) return 0;
+  const items = incoming.map(diagnosticSample);
   await ensureTelemetryTables();
   if (process.env.TELEMETRY_BATCH_WRITES_ENABLED === "1") return writeClientErrorBatch(meta, items);
   // 재전송은 요청 단위로 이뤄진다. 기본 경로에서도 먼저 쓴 항목만 남지 않게 한다.
