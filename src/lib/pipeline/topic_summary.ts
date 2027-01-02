@@ -1,5 +1,6 @@
 import { measureCompletion, modelFetch, safeModelError } from "./model_usage";
 import OpenAI from "openai";
+import { summaryDatesSupported } from "./summary_dates";
 import { recordDiagnostic, diagnosticFailure } from "./diagnostics";
 
 /** 소식 요약만 이 모델로 쓴다. 번역·키워드 추출 등 나머지는 OPENAI_MODEL을 그대로 쓴다. */
@@ -234,8 +235,12 @@ export async function writeTopicSummary(input: TopicSummaryInput): Promise<Topic
 
   try {
     const first = await request();
-    let best = first.summary;
-    const problems = review(best);
+    // Dates never trigger an extra request. Only article text supplied to the
+    // model counts as evidence, not the topic keyword or publication metadata.
+    const supported = (copy: TopicSummary) =>
+      summaryDatesSupported(copy.ko.summary, copy.en.summary, sourceText);
+    let best = supported(first.summary) ? first.summary : null;
+    const problems = review(first.summary);
     if (problems.length > 0) {
       recordDiagnostic("summary_rewrite", "ok", { inputCount: problems.length });
       messages.push(
@@ -244,11 +249,20 @@ export async function writeTopicSummary(input: TopicSummaryInput): Promise<Topic
       );
       try {
         const second = (await request()).summary;
-        if (review(second).length < problems.length) best = second;
+        const remaining = review(second).length;
+        if (remaining < problems.length || (!best && remaining === problems.length)) {
+          if (supported(second)) best = second;
+          else recordDiagnostic("summary_date", "invalid_response");
+        }
       } catch (error) {
-        // 첫 번째 글은 이미 쓸 수 있는 상태다. 다시 쓰기에 실패해도 버리지 않는다.
+        // 첫 번째 문안에 날짜 근거가 있으면 그대로 사용할 수 있다.
         recordDiagnostic("summary_rewrite", diagnosticFailure(error));
       }
+    }
+    if (!best) {
+      recordDiagnostic("summary_date", "fallback");
+      recordDiagnostic("summary", "fallback", { durationMs: Date.now() - startedAt });
+      return null;
     }
     const summary: TopicSummary = {
       ko: { ...best.ko, summary: trimToSentence(best.ko.summary, KO_MAX_CHARS) },

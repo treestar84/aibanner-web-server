@@ -109,3 +109,53 @@ test("feed timestamps and the processing date do not become evidence of a launch
   assert.match(user.content, /December 20, 2026/);
   assert.match(system.content, /event date/i);
 });
+
+test("a feed day, keyword, or two unrelated small numbers cannot supply a release day", async () => {
+  const base = { ...INPUT, keyword: "Widget 3 · January 1, 2027",
+    articles: [{...INPUT.articles[0], publishedAt:"2027-01-01T00:00:00Z",
+      text: "Widget 3 has 1 mode for 1 user. Submitted on December 30, 2026."}] };
+  const { result, bodies } = await withReplies([
+    reply("1월 1일 Widget 3을 공개했습니다.", "Widget 3 launched on January 1."),
+  ], () => writeTopicSummary(base));
+  assert.equal(bodies.length, 1, "checking an unsupported date must not trigger a generation call");
+  assert.equal(result, null, "let the caller use the existing headline or last good copy");
+});
+
+test("dates in either language must be grounded in text actually sent to the model", async () => {
+  const input = { ...INPUT, articles: [{ ...INPUT.articles[0], text: "Beta opened on Dec. 20, 2026." }] };
+  for (const [ko, en] of [
+    ["12월 22일 시작했습니다.", "Beta opened on December 20."],
+    ["12월 20일 시작했습니다.", "Beta opened on 22nd December."],
+    ["2026년 12월 21일부터입니다.", "Beta opened on 2026-12-20."],
+    ["시작했습니다.", "Beta opened January 2."],
+  ]) {
+    const { result, bodies } = await withReplies([reply(ko, en)], () => writeTopicSummary(input));
+    assert.equal(result, null);
+    assert.equal(bodies.length, 1);
+  }
+  const outside = { ...input, fullTexts: [{domain:"test.com", text:"x".repeat(8000)+" January 1."}] };
+  const { result } = await withReplies([reply(GOOD_KO, "Beta opened January 1.")],
+    () => writeTopicSummary(outside));
+  assert.equal(result, null);
+});
+
+test("an existing rewrite may recover a date but may not replace grounded copy with an unsupported day", async () => {
+  const wrong = GOOD_KO.replace("12월 20일", "12월 21일");
+  const earlier = await withReplies([reply("12월 20일 시작했습니다."), reply(wrong)], () => writeTopicSummary(INPUT));
+  assert.equal(earlier.bodies.length, 2);
+  assert.equal(earlier.result?.ko.summary, "12월 20일 시작했습니다.");
+  const later = await withReplies([reply("12월 21일 시작했습니다."), reply(GOOD_KO)], () => writeTopicSummary(INPUT));
+  assert.equal(later.bodies.length, 2);
+  assert.equal(later.result?.ko.summary, GOOD_KO);
+  const neither = await withReplies([reply("12월 21일 시작했습니다."), new Error("down")], () => writeTopicSummary(INPUT));
+  assert.equal(neither.bodies.length, 2);
+  assert.equal(neither.result, null);
+});
+
+test("prefer an equally short grounded rewrite to an unsupported date", async () => {
+  const { result, bodies } = await withReplies([
+    reply("12월 21일 시작했습니다."), reply("12월 20일 시작했습니다."),
+  ], () => writeTopicSummary(INPUT));
+  assert.equal(bodies.length, 2);
+  assert.equal(result?.ko.summary, "12월 20일 시작했습니다.");
+});
