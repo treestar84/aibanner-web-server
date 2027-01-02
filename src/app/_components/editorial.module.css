@@ -124,7 +124,8 @@
 .footer { display: flex; gap: 24px; align-items: center; padding-block: 28px 36px; border-top: 2px solid var(--ink); color: var(--muted); }
 .footerBrand { font: italic 27px Georgia, serif; letter-spacing: -1px; color: var(--ink); }
 .footer p { font-size: 12px; }
-.footer > span { margin-left: auto; font-size: 10px; letter-spacing: .08em; }
+.support { display: flex; flex-wrap: wrap; gap: 0 18px; margin-left: auto; font-size: 13px; }
+.support a { display: inline-flex; align-items: center; min-height: 44px; text-decoration: underline; text-underline-offset: 3px; }
 
 @media (max-width: 1000px) {
   .intro { align-items: start; flex-direction: column; gap: 14px; }
@@ -173,7 +174,7 @@
   .pickCopy h2 { font-size: 20px; }
   .pickHero { max-height: 280px; }
   .footer { flex-wrap: wrap; gap: 12px 20px; padding-block: 24px; }
-  .footer > span { width: 100%; margin: 0; }
+  .support { width: 100%; margin: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
   .site *, .site *::before, .site *::after { transition: none !important; animation: none !important; }

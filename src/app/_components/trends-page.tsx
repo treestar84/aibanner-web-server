@@ -70,7 +70,7 @@ export default async function TrendsPage(english: boolean) {
       <header className={styles.intro}>
         <div>
           <p className={styles.eyebrow}>THE DAILY CONTEXT</p>
-          <h1>{english ? "AI trends today" : "지금, AI의 흐름."}</h1>
+          <h1>{english ? "Live AI trends" : "지금, AI의 흐름."}</h1>
           <p className={styles.description}>{english ? "Follow what’s changing and read the original reporting." : "빠르게 바뀌는 소식 속에서, 알아둘 맥락을 읽어보세요."}</p>
         </div>
         <p className={styles.freshness}>

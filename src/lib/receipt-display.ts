@@ -27,8 +27,8 @@ export function receiptDisplay(
       : `✈ 이 영수증을 ${total.toLocaleString("ko-KR")}명이 열어봤어요`,
     callout: english ? "Make your own receipt" : "나도 영수증 발행하기",
     description: english
-      ? "Collect and share AI trends on a single page with Vibenow."
+      ? "Share AI trends with VibeNow for Android. Availability varies by country."
       : "Vibenow에서 AI 트렌드를 모아 한 장으로 공유해 보세요",
-    download: english ? "Get the app" : "앱 받기",
+    download: english ? "Check Google Play" : "앱 받기",
   };
 }

@@ -314,6 +314,9 @@ test("English index and popular pages retain the snapshot, ranking and English n
   for (const route of ["en/app", "en/burning"]) {
     const html = await h.html(route);
     assert.ok(html.includes("English 1"));
+    for (const path of ["contact", "news", "privacy"]) {
+      assert.ok(html.includes('href="https://vibenow-app.vercel.app/en/' + path + '" rel="noreferrer"'));
+    }
     assert.doesNotMatch(html, /[가-힣]/);
     for (const section of ["app", "burning", "expert-picks"]) {
       assert.ok(html.includes('href="/en/' + section + '"'));
@@ -332,7 +335,10 @@ test("English articles and missing content never advertise Korean navigation", a
   const article = await h.html("en/k/[id]", row.keyword_id, "burning", row.snapshot_id);
   assert.doesNotMatch(article, /[가-힣]/);
   assert.match(article, /href="\/en\/burning" class="back"/);
-  assert.match(article, /Get the app/);
+  assert.match(article, /Check Google Play/);
+  assert.match(article, /availability varies by country/);
+  assert.ok(article.includes("com.aitrendwidget.ai_trend_news&amp;hl=en"));
+  assert.ok(!article.includes("&amp;gl="));
   const empty = pageHarness({getLatestSnapshotWithKeywords:null});
   for (const route of ["en/app", "en/burning"]) {
     assert.doesNotMatch(await empty.html(route), /[가-힣]/);

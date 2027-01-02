@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { playStoreLink, siteLink } from "@/lib/public-links";
 import type { ReactNode } from "react";
 import styles from "./editorial.module.css";
 
@@ -48,7 +49,11 @@ export function EditorialShell({
       <footer className={styles.footer}>
         <Link href={prefix + "/app"} prefetch={false} className={styles.footerBrand}>VibeNow.</Link>
         <p>{english ? "One topic, multiple sources." : "하나의 키워드, 여러 개의 시선."}</p>
-        <span>AI, IN CONTEXT.</span>
+        <nav className={styles.support} aria-label={english ? "About VibeNow" : "서비스 안내"}>
+          <a href={siteLink(english, "news")} rel="noreferrer">{english ? "News briefings" : "뉴스 브리핑"}</a>
+          <a href={siteLink(english, "privacy")} rel="noreferrer">{english ? "Privacy" : "개인정보처리방침"}</a>
+          <a href={siteLink(english, "contact")} rel="noreferrer">{english ? "Contact" : "문의"}</a>
+        </nav>
       </footer>
     </div>
   );
@@ -59,10 +64,10 @@ export function AppCallout({ children, english = false }: { children: ReactNode;
     <div className={styles.appCallout}>
       <div>
         <p>{children}</p>
-        <span>{english ? "Get daily updates with widgets and notifications." : "위젯·알림으로 매일 업데이트를 받아보세요"}</span>
+        <span>{english ? "Android app availability varies by country. You can keep reading on the web." : "위젯·알림으로 매일 업데이트를 받아보세요"}</span>
       </div>
-      <a className={styles.primaryLink} href="https://play.google.com/store/apps/details?id=com.aitrendwidget.ai_trend_news">
-        {english ? "Get the app" : "앱 받기"} <span aria-hidden="true">↗</span>
+      <a className={styles.primaryLink} href={playStoreLink(english)} rel="noreferrer">
+        {english ? "Check Google Play" : "앱 받기"} <span aria-hidden="true">↗</span>
       </a>
     </div>
   );

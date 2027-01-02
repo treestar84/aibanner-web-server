@@ -1,4 +1,6 @@
 import { cache } from "react";
+import { apiFailureKind } from "@/lib/api-failure";
+import { playStoreLink } from "@/lib/public-links";
 import { receiptDisplay } from "@/lib/receipt-display";
 import { notFound } from "next/navigation";
 import { headers } from "next/headers";
@@ -23,15 +25,12 @@ const getReceiptByCode = cache(async (code: string) => {
   try {
     removed = await findRemovedCommunityItems(receipt.contentKeys);
   } catch (err) {
-    console.error("[/r/[code]] removed-item lookup failed", err);
+    console.error("[/r/[code]] removed-item lookup failed", apiFailureKind(err));
   }
   return { ...receipt, ...receiptDisplay(receipt, removed) };
 });
 
 let warnedMissingSecret = false;
-
-const PLAY_STORE_URL =
-  "https://play.google.com/store/apps/details?id=com.aitrendwidget.ai_trend_news";
 
 export async function generateMetadata({
   params,
@@ -99,7 +98,7 @@ export default async function ReceiptPage({
         if (await recordReceiptOpen(receipt.id, visitorHash)) openCount += 1;
       } catch (err) {
         // 집계 실패가 영수증 열람을 막지 않게 한다.
-        console.error("[/r/[code]] open tracking failed", err);
+        console.error("[/r/[code]] open tracking failed", apiFailureKind(err));
       }
     }
   }
@@ -126,7 +125,8 @@ export default async function ReceiptPage({
           </p>
         </div>
         <a
-          href={PLAY_STORE_URL}
+          href={playStoreLink(receipt.lang === "en")}
+          rel="noreferrer"
           className="shrink-0 rounded-lg bg-indigo-500 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-400 transition-colors"
         >
           {receipt.download}

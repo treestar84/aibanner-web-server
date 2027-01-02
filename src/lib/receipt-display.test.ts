@@ -18,7 +18,7 @@ test("English receipts localize metadata, controls and view counts without chang
   assert.equal(page.body, receipt.body);
   assert.equal(page.title, "Vibenow Trend Receipt · 2 items");
   assert.match(receiptDisplay({ ...receipt, itemCount: 1 }, new Set()).title, /1 item$/);
-  assert.equal(page.download, "Get the app");
+  assert.equal(page.download, "Check Google Play");
   assert.doesNotMatch(page.callout + page.description, /[가-힣]/);
   assert.match(page.opens(1), /1 person has/);
   assert.match(page.opens(1024), /1,024 people have/);
