@@ -54,6 +54,17 @@ const parser = new Parser<ChannelFields, VideoFields>({
   },
 });
 
+// 같은 시각에 503을 받은 네 작업이 다시 한꺼번에 요청하지 않도록 분산한다.
+// 요청 횟수는 그대로 유지하고 서버가 지정한 대기 시간보다 일찍 보내지 않는다.
+export function youtubeRetryDelay(channelId: string, retryAfter: string | null, now = Date.now()) {
+  const raw = retryAfter?.trim();
+  const requested = !raw ? 0 : /^\d+$/.test(raw) ? Number(raw) * 1000 :
+    /GMT$/i.test(raw) ? Date.parse(raw) - now : NaN;
+  if (!Number.isFinite(requested) || requested > 1500) return null;
+  const index = Math.max(0, YOUTUBE_CHANNELS.findIndex((c) => c.channelId === channelId));
+  return Math.min(1500, Math.max(350, requested) + (index % 4) * 175);
+}
+
 async function fetchFeed(channelId: string, deadline: AbortSignal, sample: SourceSample): Promise<string> {
   const url = new URL("https://www.youtube.com/feeds/videos.xml");
   url.searchParams.set("channel_id", channelId);
@@ -72,10 +83,9 @@ async function fetchFeed(channelId: string, deadline: AbortSignal, sample: Sourc
     await response.body?.cancel();
     // 503만 한 번 더 시도한다. 서버가 긴 대기를 요청하면 다음 회차에 수집한다.
     if (attempt === 0 && response.status === 503) {
-      const retry = response.headers.get("retry-after")?.trim();
-      const ms = !retry ? 350 : /^\d+$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
-      if (Number.isFinite(ms) && ms <= 1500) {
-        sample.retryDelayMs = Math.max(350, ms);
+      const ms = youtubeRetryDelay(channelId, response.headers.get("retry-after"));
+      if (ms !== null) {
+        sample.retryDelayMs = ms;
         await wait(sample.retryDelayMs, undefined, { signal });
         continue;
       }

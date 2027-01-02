@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { collectYoutubeItems, YOUTUBE_CHANNELS } from "./youtube_source";
+import { collectYoutubeItems, YOUTUBE_CHANNELS, youtubeRetryDelay } from "./youtube_source";
 
 import { AllPartsFailed } from "./source_report";
 
@@ -25,6 +25,17 @@ test("랭킹용 GitHub 채널을 freeCodeCamp와 구분하고 채널 ID 중복�
   assert.equal(YOUTUBE_CHANNELS.find((c) => c.name === "GitHub")?.channelId, GITHUB);
   assert.equal(new Set(YOUTUBE_CHANNELS.map((c) => c.channelId)).size, YOUTUBE_CHANNELS.length);
   assert.ok(YOUTUBE_CHANNELS.every((c) => /^UC[\w-]{22}$/.test(c.channelId)));
+});
+
+test("503 재요청은 채널별로 분산하고 길거나 잘못된 대기 지시는 보류한다", () => {
+  const ids = YOUTUBE_CHANNELS.slice(0, 4).map((c) => c.channelId);
+  const now = Date.parse("2027-01-01T01:00:00Z");
+  assert.deepEqual(ids.map(id => youtubeRetryDelay(id, null)), [350,525,700,875]);
+  assert.equal(youtubeRetryDelay(ids[3], "1"), 1500);
+  assert.equal(youtubeRetryDelay(ids[0], new Date(now + 1000).toUTCString(), now), 1000);
+  for (const value of ["2","-1","foo","1.5",new Date(now+2000).toUTCString()]) {
+    assert.equal(youtubeRetryDelay(ids[0], value, now), null);
+  }
 });
 
 test("피드의 실제 이름과 게시일을 쓰고 혼입된 채널, 미래 영상, 영상 ID가 다른 링크를 걸러낸다", async (t) => {
@@ -73,7 +84,7 @@ test("503만 한 번 복구하며 장기 대기 요청, 404, 잘못된 채널은
   assert.equal(result.activity?.retried, 2);
   assert.equal(result.activity?.recovered, 1);
   assert.equal(result.activity?.retryDeferred, 1);
-  assert.equal(result.activity?.retryDelayMs, 700);
+  assert.equal(result.activity?.retryDelayMs, 875);
   assert.equal(result.items.length, 1);
   assert.equal(result.partCount, YOUTUBE_CHANNELS.length);
   assert.equal(result.successfulChannels?.length, YOUTUBE_CHANNELS.length - 4);
