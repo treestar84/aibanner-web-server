@@ -65,40 +65,77 @@ export function youtubeRetryDelay(channelId: string, retryAfter: string | null, 
   return Math.min(1500, Math.max(350, requested) + (index % 4) * 175);
 }
 
-async function fetchFeed(channelId: string, deadline: AbortSignal, sample: SourceSample): Promise<string> {
+// 회차 안에서만 공유한다. 네 자리가 재시도에 모두 점유되면 느린 응답 때문에
+// 뒤쪽 정상 채널이 15초 안에 첫 요청조차 못 할 수 있다. 재시도는 항상 줄 끝에 둔다.
+class FeedQueue {
+  private free = 4;
+  private readonly waiting: (() => void)[] = [];
+  private nextRetry = 0;
+
+  async acquire() {
+    if (this.free > 0) this.free--;
+    else await new Promise<void>(resolve => this.waiting.push(resolve));
+  }
+
+  release() {
+    const next = this.waiting.shift();
+    if (next) next();
+    else this.free++;
+  }
+
+  // 앞 요청을 기다리는 사이에 원래의 재시도 대기가 겹쳐도 한꺼번에 재전송하지 않는다.
+  async paceRetry(signal: AbortSignal) {
+    const now = performance.now();
+    const start = Math.max(now, this.nextRetry);
+    this.nextRetry = start + 200;
+    if (start > now) await wait(Math.ceil(start - now), undefined, { signal });
+  }
+}
+
+async function fetchFeed(channelId: string, deadline: AbortSignal, sample: SourceSample, queue: FeedQueue): Promise<string> {
   const url = new URL("https://www.youtube.com/feeds/videos.xml");
   url.searchParams.set("channel_id", channelId);
-  const signal = AbortSignal.any([deadline, AbortSignal.timeout(8000)]);
+  let signal = deadline;
   for (let attempt = 0; ; attempt++) {
-    signal.throwIfAborted();
-    sample.attempts = attempt + 1;
-    sample.http = undefined;
-    const response = await fetch(url, {
-      headers: { "User-Agent": "VibeNow/1.0", Accept: "application/atom+xml, application/xml" },
-      redirect: "error", cache: "no-store", signal,
-    });
-    sample.http = response.status;
-    if (attempt === 0) sample.firstHttp = response.status;
-    if (response.ok) return (await readLimitedBody(response, 1024 * 1024)).toString("utf8");
-    await response.body?.cancel();
-    // 503만 한 번 더 시도한다. 서버가 긴 대기를 요청하면 다음 회차에 수집한다.
-    if (attempt === 0 && response.status === 503) {
-      const ms = youtubeRetryDelay(channelId, response.headers.get("retry-after"));
-      if (ms !== null) {
-        sample.retryDelayMs = ms;
-        await wait(sample.retryDelayMs, undefined, { signal });
-        continue;
+    await queue.acquire();
+    try {
+      signal.throwIfAborted();
+      if (attempt === 0) signal = AbortSignal.any([deadline, AbortSignal.timeout(8000)]);
+      else {
+        await queue.paceRetry(signal);
+        signal.throwIfAborted();
       }
-      sample.retryDeferred = true;
+      sample.attempts = attempt + 1;
+      sample.http = undefined;
+      const response = await fetch(url, {
+        headers: { "User-Agent": "VibeNow/1.0", Accept: "application/atom+xml, application/xml" },
+        redirect: "error", cache: "no-store", signal,
+      });
+      sample.http = response.status;
+      if (attempt === 0) sample.firstHttp = response.status;
+      if (response.ok) return (await readLimitedBody(response, 1024 * 1024)).toString("utf8");
+      await response.body?.cancel();
+      if (attempt === 0 && response.status === 503) {
+        const ms = youtubeRetryDelay(channelId, response.headers.get("retry-after"));
+        if (ms !== null) {
+          sample.retryDelayMs = ms; // 기존 지표는 채널별 기본 대기량이며 대기열 시간은 제외한다.
+          // 기존 503 대기 중에는 자리를 유지해 첫 요청도 한꺼번에 몰리지 않게 한다.
+          await wait(ms, undefined, { signal });
+          continue;
+        }
+        sample.retryDeferred = true;
+      }
+      throw new Error(`YouTube feed HTTP ${response.status}`);
+    } finally {
+      queue.release();
     }
-    throw new Error(`YouTube feed HTTP ${response.status}`);
   }
 }
 
 async function fetchChannel(
-  channel: YouTubeChannel, cutoff: number, now: number, deadline: AbortSignal, sample: SourceSample,
+  channel: YouTubeChannel, cutoff: number, now: number, deadline: AbortSignal, sample: SourceSample, queue: FeedQueue,
 ): Promise<RssItem[]> {
-  const xml = await fetchFeed(channel.channelId, deadline, sample);
+  const xml = await fetchFeed(channel.channelId, deadline, sample, queue);
   if (!xml.trim()) {
     sample.emptyDocument = true;
     throw new Error("Empty YouTube feed document");
@@ -144,20 +181,23 @@ export async function collectYoutubeItems(
 ): Promise<SourceReport> {
   const now = Date.now();
   const deadline = AbortSignal.timeout(15_000);
+  const queue = new FeedQueue();
   return collectParts(
     YOUTUBE_CHANNELS.map((channel) => ({
       name: channel.name, healthKey: channel.channelId,
       collect: (sample) => {
         sample.attempts = 0;
         const cutoff = now - channelHours(channel.channelId) * 3_600_000;
-        return fetchChannel(channel, cutoff, now, deadline, sample).catch((error: unknown) => {
+        return fetchChannel(channel, cutoff, now, deadline, sample, queue).catch((error: unknown) => {
           if (deadline.aborted || (error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name))) {
             sample.timedOut = true;
+            if (sample.firstHttp === 503 && sample.attempts === 1) sample.retryDeferred = true;
           }
           throw error;
         });
       },
     })),
-    { concurrency: 4, measure: true },
+    // 모든 첫 요청을 즉시 대기열에 등록한다. 실제 동시 요청 수는 FeedQueue에서 제한한다.
+    { measure: true },
   );
 }

@@ -174,3 +174,48 @@ test("전체 수집 기한이 지나면 진행 중 요청은 취소하고 대기
     return true;
   });
 });
+
+test("여러 채널의 503 재시도가 미조회 채널의 첫 요청을 앞지르지 않는다", async t => {
+  const busy = new Set(YOUTUBE_CHANNELS.slice(0, 4).map(c => c.channelId));
+  const calls: string[] = [];
+  let active = 0, peak = 0;
+  t.mock.method(global, "fetch", async (input: Parameters<typeof fetch>[0]) => {
+    const id = channelId(input);
+    const retry = calls.includes(id);
+    calls.push(id);
+    peak = Math.max(++active, peak);
+    await new Promise(resolve => setImmediate(resolve));
+    active--;
+    if (!retry && busy.has(id)) return new Response(null, {status: 503});
+    return feed(id, video(id, id.slice(-11)));
+  });
+  const report = await collectYoutubeItems();
+  assert.equal(new Set(calls.slice(0, YOUTUBE_CHANNELS.length)).size, YOUTUBE_CHANNELS.length);
+  assert.equal(calls.length, YOUTUBE_CHANNELS.length + busy.size);
+  assert.equal(report.activity?.recovered, busy.size);
+  assert.equal(report.successfulChannels?.length, YOUTUBE_CHANNELS.length);
+  assert.ok(peak <= 4);
+});
+
+test("전체 기한이 끝나면 대기 중이던 재시도는 전송하지 않고 다른 채널의 성공은 보존한다", async t => {
+  const deadline = new AbortController();
+  const normal = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => ms === 15_000 ? deadline.signal : normal(ms));
+  const busy = new Set(YOUTUBE_CHANNELS.slice(0, 4).map(c => c.channelId));
+  const called = new Set<string>();
+  t.mock.method(global, "fetch", async (input: Parameters<typeof fetch>[0]) => {
+    const id = channelId(input);
+    assert.ok(!called.has(id));
+    called.add(id);
+    if (called.size === YOUTUBE_CHANNELS.length) deadline.abort(new DOMException("Timeout", "TimeoutError"));
+    return busy.has(id) ? new Response(null, { status: 503 }) : feed(id);
+  });
+  const result = await collectYoutubeItems();
+  assert.equal(called.size, YOUTUBE_CHANNELS.length);
+  assert.equal(result.activity?.attempts, YOUTUBE_CHANNELS.length);
+  assert.equal(result.activity?.retried, 0);
+  assert.equal(result.activity?.retryDeferred, busy.size);
+  assert.equal(result.activity?.neverStarted, 0);
+  assert.equal(result.successfulChannels?.length, YOUTUBE_CHANNELS.length - busy.size);
+  assert.ok(result.successfulChannels?.every(row => !busy.has(row.channelId)));
+});
