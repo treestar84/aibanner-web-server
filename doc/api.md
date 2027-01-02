@@ -597,3 +597,9 @@ Flutter 앱 에러 배치 리포트. `(day, fingerprint, app_version)` 그룹 �
 | 배포 | DB 확장 → 서버 → 앱 순으로 진행한다. 구버전 서버는 별도의 이미지·작성자 신고를 구분할 수 없다. |
 
 운영자 인증 후 `GET /api/admin/posts/reported`로 자동 숨김과 미처리 신고를 확인한다. `POST /api/admin/posts/{id}/resolve`에는 해당 행의 `revision`, `version`, `status`와 `action`을 보낸다. `ban`은 작성자를 제재하며 글 판정은 대기 상태로 남긴다. `remove`는 게시물을 숨기고 `dismiss`는 공개 상태를 유지한 채 종결한다. `restore`는 신고로 자동 숨김된 글만 복원한다. 추가 신고 또는 글 수정으로 409를 받으면 새로고침하고 다시 판단한다. 운영자 토큰이나 신고자 식별값은 보고서에 기록하지 않는다.
+
+### 커뮤니티 사진
+
+`POST /api/v1/posts/upload-image`가 반환한 `imageUrl`을 그대로 `POST /api/v1/posts`로 보낸다. `BLOB_STORE_ID`로 연결한 공개 저장소의 `community-posts/` 파일만 허용한다. 예전 임시글에 담긴 JPEG·PNG·GIF와 현재 WebP를 지원한다. 관리자 통합 편집에서는 기존 `expert-picks/` 이미지도 유지할 수 있다. 저장소가 설정되지 않으면 새 사진을 업로드하기 전에 503을 반환한다. 글만 쓰는 경우에는 이 설정이 필요 없다.
+
+이 검사는 연결된 저장소와 경로를 확인한다. 기기별 소유권 확인은 별도 설정과 업로드 기록을 사용한다. 사진 주소만으로 작성자 본인을 확인하거나 과거 사진의 소유자를 추정하지 않는다.

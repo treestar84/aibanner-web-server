@@ -17,7 +17,7 @@ test("community reports are reviewable from the first report without weakening a
       ["device-"+name,hash,name,name==="new" ? "1 day":"8 days"]);
   }
   await db.exec(`INSERT INTO expert_picks(id,author_type,author_device_id,body_ko,body_ko_raw,image_url) VALUES
-    (10,'user','device-writer','body','original','https://fixtures.public.blob.vercel-storage.com/file.png'),
+    (10,'user','device-writer','body','original','https://fixtures.public.blob.vercel-storage.com/community-posts/file.png'),
     (11,'editor',NULL,'editor title','body',''),
     (12,'user',NULL,'admin','body',''),
     (13,'user','device-writer','body','test','https://example.org/tracking'),
@@ -25,7 +25,7 @@ test("community reports are reviewable from the first report without weakening a
   const { POST } = await import("./route");
   const { GET } = await import("@/app/api/admin/posts/reported/route");
   const { POST: resolve } = await import("@/app/api/admin/posts/[id]/resolve/route");
-  const env = {ADMIN_PASSWORD_HASH:await hashAdminPassword("fixture","test"), ADMIN_PASSWORD_SALT:"test",ADMIN_BASIC_USER:"reviewer"};
+  const env = {BLOB_STORE_ID:"store_fixtures", ADMIN_PASSWORD_HASH:await hashAdminPassword("fixture","test"), ADMIN_PASSWORD_SALT:"test",ADMIN_BASIC_USER:"reviewer"};
   for (const [key,value] of Object.entries(env)) {
     const prev = process.env[key];
     process.env[key]=value;

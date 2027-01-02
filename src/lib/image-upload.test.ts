@@ -81,3 +81,19 @@ test("community quota rejection or database failure never reaches Blob", async (
     "test-device", async () => assert.fail("invalid images must not consume the storage quota"));
   assert.equal(invalid.status, 400);
 });
+
+test("a token without a store id cannot leave an unusable community upload", async t => {
+  const old = { BLOB_STORE_ID: process.env.BLOB_STORE_ID, BLOB_READ_WRITE_TOKEN: process.env.BLOB_READ_WRITE_TOKEN };
+  t.after(() => {
+    for (const [name, value] of Object.entries(old)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  delete process.env.BLOB_STORE_ID;
+  process.env.BLOB_READ_WRITE_TOKEN = "local-test";
+  const source = request(Buffer.from("invalid"));
+  const result = await uploadImage(source, "community-posts");
+  assert.equal(result.status, 503);
+  assert.equal(source.bodyUsed, false);
+});

@@ -3,14 +3,17 @@ import { del, put } from "@vercel/blob";
 import { NextResponse } from "next/server";
 import { ALLOWED_MIME_TYPES, MAX_FILE_SIZE_BYTES, normalizeImage } from "./image-validation";
 import { uploadResourceGuardsEnabled } from "./deferred-rollout";
+import { linkedBlobStoreId } from "./blob-image-url";
 import { readLimitedBody } from "./safe-fetch";
 
 type UploadStorage = {
-  configured(): boolean;
+  configured(prefix: "community-posts" | "expert-picks"): boolean;
   save(path: string, image: Buffer): Promise<{ url: string }>;
 };
 const blobStorage: UploadStorage = {
-  configured: () => Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID),
+  // Reject missing local configuration before a community photo can become an orphan.
+  configured: prefix => Boolean(linkedBlobStoreId()
+    || (prefix === "expert-picks" && process.env.BLOB_READ_WRITE_TOKEN)),
   save: (path, image) => put(path, image, { access: "public", contentType: "image/webp" }),
 };
 
@@ -22,7 +25,7 @@ export async function uploadImage(
   owner = `admin:${prefix}`,
   reserveStorage?: (bytes: number) => Promise<boolean>,
 ): Promise<NextResponse> {
-  if (!storage.configured()) return NextResponse.json(
+  if (!storage.configured(prefix)) return NextResponse.json(
     { error: "Image storage is not configured on server" }, { status: 503 },
   );
   let bytes: Buffer;
